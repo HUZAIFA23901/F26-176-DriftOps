@@ -37,7 +37,21 @@ class ExecutionTier(str, Enum):
 
 @dataclass
 class DecisionResult:
-    """Detailed outcome from the risk gate tier evaluation."""
+    """Detailed outcome from the risk gate tier evaluation.
+
+    Attributes:
+        tier: Assigned ExecutionTier routing policy.
+        risk_score: Composite risk score R in [0.0, 1.0].
+        d_impact: Logarithmic downstream blast-radius impact score.
+        c_ast: Structural AST confidence score.
+        f_tests: Shadow sandbox test failure ratio.
+        hard_gates_passed: True if all hard safety invariants passed.
+        class_override: True if failure_class requires mandatory Tier 2 review.
+        reasons: Human-readable audit explanations for the routing decision.
+        u_ast: Normalized structural uncertainty derived from c_ast.
+        t_compat: Type compatibility score (1.0 lossless, 0.5 cast, 0.0 incompatible).
+        t_risk: Type-cast risk component (1.0 - t_compat).
+    """
     tier: ExecutionTier
     risk_score: float
     d_impact: float

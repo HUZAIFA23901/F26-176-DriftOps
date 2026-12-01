@@ -24,11 +24,11 @@ import math
 from typing import Any, Dict
 
 # Default model parameters (overridable through src.config.Settings)
-DEFAULT_C_AST_FLOOR = 0.80
-DEFAULT_N_SAT = 10
-DEFAULT_W_D_IMPACT = 0.4
-DEFAULT_W_U_AST = 0.4
-DEFAULT_W_T_RISK = 0.2
+DEFAULT_C_AST_FLOOR = 0.80  # Minimum C_AST required by Hard Gate 2
+DEFAULT_N_SAT = 10          # Downstream model count where D_impact saturates to 1.0
+DEFAULT_W_D_IMPACT = 0.4    # Weight of logarithmic blast-radius impact
+DEFAULT_W_U_AST = 0.4       # Weight of normalized structural AST uncertainty
+DEFAULT_W_T_RISK = 0.2      # Weight of type-compatibility risk (1 - T_compat)
 
 
 def _clamp01(value: float) -> float:
