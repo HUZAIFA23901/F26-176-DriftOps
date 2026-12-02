@@ -4,54 +4,48 @@ on:
   push:
     branches:
       - main
-      - staging
   pull_request:
     branches:
       - main
-      - staging
   workflow_dispatch:
 
 jobs:
-  test-and-verify:
-    name: Test & Verify (Python ${{ matrix.python-version }})
+  verify:
+    name: Verify DriftOps Pipeline (Python 3.11)
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        python-version: ['3.10', '3.11']
 
     steps:
       - name: Checkout repository code
         uses: actions/checkout@v4
 
-      - name: Set up Python ${{ matrix.python-version }}
+      - name: Set up Python 3.11 with pip caching
         uses: actions/setup-python@v5
         with:
-          python-version: ${{ matrix.python-version }}
+          python-version: "3.11"
+          cache: "pip"
+          cache-dependency-path: "requirements.txt"
 
-      - name: Cache pip dependencies
-        uses: actions/cache@v4
-        with:
-          path: ~/.cache/pip
-          key: ${{ runner.os }}-pip-${{ matrix.python-version }}-${{ hashFiles('requirements.txt') }}
-          restore-keys: |
-            ${{ runner.os }}-pip-${{ matrix.python-version }}-
-            ${{ runner.os }}-pip-
+      - name: Configure Git identity for remediation tests
+        run: |
+          git config --global user.name "DriftOps CI"
+          git config --global user.email "ci@driftops.local"
 
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Python Syntax & Static Analysis Check
+      - name: Step 1 - Full Unit & Integration Test Suite
         run: |
-          python -m compileall src/ tests/ main.py
+          pytest -v --tb=short
 
-      - name: Execute pytest test suite
+      - name: Step 2 - End-to-End CLI Smoke Verification
         run: |
-          pytest -v
+          python main.py --demo-all --mock-sandbox
+          python main.py --demo-preflight --mock-sandbox
+          python main.py --demo-webhook --mock-sandbox
 
-      - name: Verify CLI End-to-End Orchestration
+      - name: Step 3 - Dashboard Import & Syntax Sanity Check
         run: |
-          python main.py --help
-          python main.py --demo-class1
+          python -m compileall -q src/ dashboard/ tests/ main.py
+          python -c "import dashboard.app; print('Dashboard loaded successfully')"
