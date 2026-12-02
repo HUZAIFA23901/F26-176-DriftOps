@@ -7,7 +7,8 @@ Project ID: F26-176-DriftOps
 """
 
 from functools import lru_cache
-from pydantic import Field, field_validator
+from typing import Any, Dict, Optional
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -69,14 +70,44 @@ class Settings(BaseSettings):
     )
 
     # GitHub & App Settings
-    GITHUB_TOKEN: str = Field(
+    GITHUB_TOKEN: Optional[str] = Field(
         default="mock_token",
         description="GitHub personal access or app token for status checks and PR comments",
+    )
+    github_repo: str = Field(
+        default="owner/F26-176-DriftOps",
+        description="Target GitHub repository in 'owner/repo' format",
+    )
+    github_base_branch: str = Field(
+        default="main",
+        description="Base target branch for DriftOps Pull Requests",
     )
     LOG_LEVEL: str = Field(
         default="INFO",
         description="Application logging level (DEBUG, INFO, WARNING, ERROR, CRITICAL)",
     )
+
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_github_aliases(cls, data: Any) -> Any:
+        """Allow both uppercase and lowercase GitHub configuration keys."""
+        if isinstance(data, dict):
+            normalized: Dict[str, Any] = dict(data)
+            if "github_token" in normalized and "GITHUB_TOKEN" not in normalized:
+                normalized["GITHUB_TOKEN"] = normalized.pop("github_token")
+            if "GITHUB_REPO" in normalized and "github_repo" not in normalized:
+                normalized["github_repo"] = normalized.pop("GITHUB_REPO")
+            if "GITHUB_BASE_BRANCH" in normalized and "github_base_branch" not in normalized:
+                normalized["github_base_branch"] = normalized.pop("GITHUB_BASE_BRANCH")
+            return normalized
+        return data
+
+    @property
+    def github_token(self) -> Optional[str]:
+        """Return configured GitHub token, or None if unset or mock placeholder."""
+        if not self.GITHUB_TOKEN or self.GITHUB_TOKEN == "mock_token":
+            return None
+        return self.GITHUB_TOKEN
 
     @field_validator("LOG_LEVEL")
     @classmethod

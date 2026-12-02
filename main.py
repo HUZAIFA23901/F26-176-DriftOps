@@ -124,6 +124,17 @@ def format_runlog(res: Dict[str, Any]) -> str:
     drift_desc = describe_drift(res)
     patched_sql = res.get("patched_sql", "").strip()
 
+    remediation_line = ""
+    remediation = res.get("remediation")
+    if remediation:
+        action_type = remediation.get("action_type", "UNKNOWN")
+        branch_name = remediation.get("branch_name") or (res.get("git_patch") or {}).get("branch_name") or "N/A"
+        target_url = remediation.get("html_url", "N/A")
+        mode_badge = f"{YELLOW}(Dry-Run){RESET}" if remediation.get("dry_run", True) else f"{GREEN}(Live){RESET}"
+        remediation_line = (
+            f"\n[9] REMEDIATION ACTION : {action_type} | Branch: {branch_name} | URL: {target_url} {mode_badge}"
+        )
+
     runlog = f"""===============================================================
                    DRIFTOPS ENGINE RUNLOG                       
 ===============================================================
@@ -134,12 +145,16 @@ def format_runlog(res: Dict[str, Any]) -> str:
 [5] SANDBOX EXECUTION  : {sandbox_str}
 [6] HARD SAFETY GATES  : {gates_str}
 [7] RISK SCORE (R)     : {risk_score:.2f} (D_impact={d_impact:.2f}, 1-C_AST={one_minus_c:.2f})
-[8] SYSTEM DECISION    : {decision_str}
+[8] SYSTEM DECISION    : {decision_str}{remediation_line}
 ==============================================================="""
     return runlog
 
 
-def run_class_demo(class_num: int, use_mock_sandbox: bool = False) -> Dict[str, Any]:
+def run_class_demo(
+    class_num: int,
+    use_mock_sandbox: bool = False,
+    remediate_dry_run: bool = True,
+) -> Dict[str, Any]:
     """Execute scenario demonstration for a specific failure class (1 through 7)."""
     from src.orchestrator.runner import run_drift_repair_pipeline
 
@@ -169,6 +184,7 @@ def run_class_demo(class_num: int, use_mock_sandbox: bool = False) -> Dict[str, 
             failure_class="column_rename",
             payload={"old_col": "customer_phone", "new_col": "contact_number"},
             mock_sandbox_result=mock_sandbox,
+            remediate_dry_run=remediate_dry_run,
         )
     elif class_num == 2:
         # Class 2: Narrowing Type Shift
@@ -183,6 +199,7 @@ def run_class_demo(class_num: int, use_mock_sandbox: bool = False) -> Dict[str, 
             target_type="INTEGER",
             payload={"column_name": "loyalty_tier", "source_type": "VARCHAR", "target_type": "INTEGER"},
             mock_sandbox_result=mock_sandbox,
+            remediate_dry_run=remediate_dry_run,
         )
     elif class_num == 3:
         # Class 3: Column Drop & Add
@@ -195,6 +212,7 @@ def run_class_demo(class_num: int, use_mock_sandbox: bool = False) -> Dict[str, 
             failure_class="column_drop_add",
             payload={"dropped_columns": ["legacy_fax_number"], "added_columns": []},
             mock_sandbox_result=mock_sandbox,
+            remediate_dry_run=remediate_dry_run,
         )
     elif class_num == 4:
         # Class 4: Nullability Shift
@@ -207,6 +225,7 @@ def run_class_demo(class_num: int, use_mock_sandbox: bool = False) -> Dict[str, 
             failure_class="nullability",
             payload={"column_name": "email", "default_value": "''"},
             mock_sandbox_result=mock_sandbox,
+            remediate_dry_run=remediate_dry_run,
         )
     elif class_num == 5:
         # Class 5: Model / Table Identifier Rename
@@ -224,6 +243,7 @@ def run_class_demo(class_num: int, use_mock_sandbox: bool = False) -> Dict[str, 
                 "new_table_name": "customers_v2",
             },
             mock_sandbox_result=mock_sandbox,
+            remediate_dry_run=remediate_dry_run,
         )
     elif class_num == 6:
         # Class 6: Semantic / Business Logic Shift
@@ -237,6 +257,7 @@ def run_class_demo(class_num: int, use_mock_sandbox: bool = False) -> Dict[str, 
             failure_class="semantic_shift",
             candidate_patch_override="SELECT customer_id, email FROM raw.raw_customers WHERE status = 'VERIFIED'",
             mock_sandbox_result=mock_sandbox,
+            remediate_dry_run=remediate_dry_run,
         )
     elif class_num == 7:
         # Class 7: Grain / PK Uniqueness Assertion Violation
@@ -249,6 +270,7 @@ def run_class_demo(class_num: int, use_mock_sandbox: bool = False) -> Dict[str, 
             failure_class="grain_violation",
             payload={"reason": "duplicate key value violates unique constraint 'orders_pkey'"},
             mock_sandbox_result={"f_tests": 0.50, "total": 4, "passed": 2, "failed": 2, "port": 5433},
+            remediate_dry_run=remediate_dry_run,
         )
     else:
         raise ValueError(f"Invalid failure class: {class_num}. Supported range is 1 to 7.")
@@ -257,7 +279,10 @@ def run_class_demo(class_num: int, use_mock_sandbox: bool = False) -> Dict[str, 
     return res
 
 
-def run_all_classes_demo(use_mock_sandbox: bool = False) -> int:
+def run_all_classes_demo(
+    use_mock_sandbox: bool = False,
+    remediate_dry_run: bool = True,
+) -> int:
     """Execute all 7 failure class scenarios sequentially with summary audit table."""
     print(f"\n{BOLD}{CYAN}===============================================================")
     print(f"        DRIFTOPS 7-CLASS TAXONOMY SEQUENTIAL DEMONSTRATION      ")
@@ -266,7 +291,11 @@ def run_all_classes_demo(use_mock_sandbox: bool = False) -> int:
     summary_records: List[Dict[str, Any]] = []
 
     for cls in range(1, 8):
-        res = run_class_demo(cls, use_mock_sandbox=use_mock_sandbox)
+        res = run_class_demo(
+            cls,
+            use_mock_sandbox=use_mock_sandbox,
+            remediate_dry_run=remediate_dry_run,
+        )
         summary_records.append({
             "class": f"Class {cls}",
             "desc": describe_drift(res),
@@ -300,7 +329,10 @@ def run_all_classes_demo(use_mock_sandbox: bool = False) -> int:
     return 0
 
 
-def run_preflight_demo(use_mock_sandbox: bool = False) -> int:
+def run_preflight_demo(
+    use_mock_sandbox: bool = False,
+    remediate_dry_run: bool = True,
+) -> int:
     """Execute Proactive Pre-flight Schema Snapshot & Diff Engine demo."""
     from src.detector.preflight import ColumnSchema, TableSchema
     from src.orchestrator.runner import run_preflight_pipeline
@@ -351,6 +383,7 @@ def run_preflight_demo(use_mock_sandbox: bool = False) -> int:
         live_schema=live,
         model_sql_map=model_sql_map,
         mock_sandbox_result=mock_sandbox,
+        remediate_dry_run=remediate_dry_run,
     )
 
     print(f"{BOLD}{GREEN}Found {len(reports)} schema drift discrepancies before pipeline execution:{RESET}\n")
@@ -467,12 +500,18 @@ def main() -> None:
         help="Simulate shadow sandbox execution without requiring live Docker container daemon",
     )
     parser.add_argument(
+        "--live-remediate",
+        action="store_true",
+        help="Execute live Git branch/commit and GitHub REST remediation instead of safe dry-run mode",
+    )
+    parser.add_argument(
         "--run-tests",
         action="store_true",
         help="Execute full pytest test suite across all modules",
     )
 
     args = parser.parse_args()
+    remediate_dry_run = not args.live_remediate
 
     # If no flags passed, default to running Class 1 demo (preserving existing behavior)
     has_flags = any([
@@ -485,20 +524,20 @@ def main() -> None:
     ])
 
     if not has_flags:
-        run_class_demo(1, use_mock_sandbox=args.mock_sandbox)
+        run_class_demo(1, use_mock_sandbox=args.mock_sandbox, remediate_dry_run=remediate_dry_run)
         return
 
     if args.demo_class1:
-        run_class_demo(1, use_mock_sandbox=args.mock_sandbox)
+        run_class_demo(1, use_mock_sandbox=args.mock_sandbox, remediate_dry_run=remediate_dry_run)
 
     if args.demo_class is not None:
-        run_class_demo(args.demo_class, use_mock_sandbox=args.mock_sandbox)
+        run_class_demo(args.demo_class, use_mock_sandbox=args.mock_sandbox, remediate_dry_run=remediate_dry_run)
 
     if args.demo_all:
-        run_all_classes_demo(use_mock_sandbox=args.mock_sandbox)
+        run_all_classes_demo(use_mock_sandbox=args.mock_sandbox, remediate_dry_run=remediate_dry_run)
 
     if args.demo_preflight:
-        run_preflight_demo(use_mock_sandbox=args.mock_sandbox)
+        run_preflight_demo(use_mock_sandbox=args.mock_sandbox, remediate_dry_run=remediate_dry_run)
 
     if args.demo_webhook:
         run_webhook_demo(use_mock_sandbox=args.mock_sandbox)

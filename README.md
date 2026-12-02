@@ -193,3 +193,6 @@ For in-depth architecture details and local testing instructions, refer to the [
 
 Detailed contributor breakdown and milestone records are maintained in [CONTRIBUTORS.md](CONTRIBUTORS.md).
 
+
+cd D:\driftops-core
+.\venv\Scripts\Activate.ps1

@@ -32,6 +32,47 @@ from src.gate.decision_engine import evaluate_patch_tier, ExecutionTier
 from src.gate.hard_gates import check_class_override
 from src.gate.risk_calculator import calculate_d_impact
 from src.detector.preflight import detect_schema_drift, TableSchema, DriftEvent
+from src.remediation import apply_sql_patch_to_branch, execute_github_remediation
+
+
+def _attach_remediation(
+    result: Dict[str, Any],
+    model_name: str,
+    broken_sql: str,
+    patched_sql: str,
+    failure_class: str,
+    enable_remediation: bool,
+    remediate_dry_run: bool,
+    models_dir: str,
+    repo_dir: str,
+) -> Dict[str, Any]:
+    """Execute Git + GitHub remediation workflow based on routed execution tier."""
+    if not enable_remediation:
+        return result
+
+    tier_str = result.get("tier", ExecutionTier.TIER_3_FALLBACK.value)
+    git_patch_obj = None
+
+    if tier_str in (ExecutionTier.TIER_1_AUTO_FIX.value, ExecutionTier.TIER_2_ASSIST.value):
+        git_patch_obj = apply_sql_patch_to_branch(
+            model_name=model_name,
+            old_sql=broken_sql,
+            patched_sql=patched_sql,
+            failure_class=failure_class,
+            models_dir=models_dir,
+            repo_dir=repo_dir,
+            dry_run=remediate_dry_run,
+        )
+
+    remediation_obj = execute_github_remediation(
+        pipeline_result=result,
+        git_patch=git_patch_obj,
+        dry_run=remediate_dry_run,
+    )
+
+    result["git_patch"] = git_patch_obj.to_dict() if git_patch_obj else None
+    result["remediation"] = remediation_obj.to_dict()
+    return result
 
 
 def run_drift_repair_pipeline(
@@ -51,6 +92,10 @@ def run_drift_repair_pipeline(
     mock_sandbox_result: Optional[Dict[str, Any]] = None,
     candidate_patch_override: Optional[str] = None,
     dialect: str = "postgres",
+    enable_remediation: bool = True,
+    remediate_dry_run: bool = True,
+    models_dir: str = "testbed/models",
+    repo_dir: str = ".",
 ) -> Dict[str, Any]:
     """Execute the complete DriftOps inline repair and verification gate pipeline.
 
@@ -90,9 +135,10 @@ def run_drift_repair_pipeline(
     )
     if norm_class in unrepairable_classes:
         d_impact = calculate_d_impact(n_downstream)
-        return {
+        fallback_result: Dict[str, Any] = {
             "broken_sql": broken_sql,
             "patched_sql": broken_sql,
+            "model_name": model_name,
             "failure_class": failure_class,
             "payload": payload or {},
             "old_column": old_column or "",
@@ -117,6 +163,17 @@ def run_drift_repair_pipeline(
             "logs": [f"Unrepairable schema drift class encountered: {failure_class}"],
             "sandbox_port": 0,
         }
+        return _attach_remediation(
+            result=fallback_result,
+            model_name=model_name,
+            broken_sql=broken_sql,
+            patched_sql=broken_sql,
+            failure_class=failure_class,
+            enable_remediation=enable_remediation,
+            remediate_dry_run=remediate_dry_run,
+            models_dir=models_dir,
+            repo_dir=repo_dir,
+        )
 
     # --------------------------------------------------------------------------
     # Step 1: Normalization & Payload Assembly
@@ -326,9 +383,10 @@ def run_drift_repair_pipeline(
                 f"Mandatory Tier 2 Assist override triggered by failure class '{failure_class}' structural constraints"
             )
 
-    return {
+    result: Dict[str, Any] = {
         "broken_sql": broken_sql,
         "patched_sql": patched_sql,
+        "model_name": model_name,
         "failure_class": failure_class,
         "payload": effective_payload,
         "old_column": old_col_val,
@@ -352,6 +410,18 @@ def run_drift_repair_pipeline(
         "sandbox_port": sandbox_port,
     }
 
+    return _attach_remediation(
+        result=result,
+        model_name=model_name,
+        broken_sql=broken_sql,
+        patched_sql=patched_sql,
+        failure_class=failure_class,
+        enable_remediation=enable_remediation,
+        remediate_dry_run=remediate_dry_run,
+        models_dir=models_dir,
+        repo_dir=repo_dir,
+    )
+
 
 def run_preflight_pipeline(
     baseline_manifest: Dict[str, Any],
@@ -361,6 +431,10 @@ def run_preflight_pipeline(
     mock_sandbox_result: Optional[Dict[str, Any]] = None,
     project_dir: str = "testbed",
     init_sql_path: str = "testbed/init.sql",
+    enable_remediation: bool = True,
+    remediate_dry_run: bool = True,
+    models_dir: str = "testbed/models",
+    repo_dir: str = ".",
 ) -> List[Dict[str, Any]]:
     """Proactive pre-flight drift detection and repair pipeline.
 
@@ -460,6 +534,10 @@ def run_preflight_pipeline(
             mock_sandbox_result=mock_sandbox_result,
             project_dir=project_dir,
             init_sql_path=init_sql_path,
+            enable_remediation=enable_remediation,
+            remediate_dry_run=remediate_dry_run,
+            models_dir=models_dir,
+            repo_dir=repo_dir,
         )
 
         report_entry = {
