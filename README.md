@@ -1,198 +1,124 @@
-# DriftOps: Inline Repair & Verification Gate for dbt-core Pipelines
+# DriftOps: Autonomous Schema Drift Repair & Verification Gate
 
 [![DriftOps CI Pipeline](https://github.com/HUZAIFA23901/F26-176-DriftOps/actions/workflows/ci.yml/badge.svg)](https://github.com/HUZAIFA23901/F26-176-DriftOps/actions/workflows/ci.yml)
 
 **Project ID:** `F26-176-DriftOps`  
-**Target Environment:** Python 3.10 / 3.11 | dbt-core 1.7+ | PostgreSQL | Docker
-
+**Stack:** Python 3.10 / 3.11 | `sqlglot` | `dbt-core` 1.7+ | PostgreSQL 15 | Docker | FastAPI | Streamlit
 
 ---
 
-## 1. Executive Summary & Architecture Overview
+## 1. Project Overview
 
-**DriftOps** is an inline repair and verification gate engineered for modern analytics engineering workflows running `dbt-core`. In enterprise data platforms, upstream operational schema modifications (column renames, type mutations, dropped fields, and relation migrations) frequently induce breaking failures downstream in dbt DAG compilation and execution.
+**DriftOps** is an autonomous schema drift repair and verification gate built for modern `dbt-core` analytics engineering workflows. When upstream operational databases evolve (column renames, type shifts, dropped fields, nullability changes, or table migrations), downstream dbt models fail silently or crash in production.
 
-Traditional recovery relies on tedious human diagnosis, manual SQL patching, and slow multi-iteration CI cycles. DriftOps automates this loop deterministically by providing:
+DriftOps automates detection, AST-level SQL synthesis, shadow container verification, deterministic risk gating, and Git/GitHub remediation through a zero-trust 4-stage pipeline.
 
-1. **Schema & Failure Detection (`src/detector`)**: Captures dbt compile/run errors, correlates dialect differentials, and computes candidate column/relation mappings using Jaro-Winkler string distance and AST metrics.
-2. **SQL AST Analysis & Compilation (`src/compiler`)**: Utilizes `sqlglot` to parse Jinja/SQL models into Abstract Syntax Trees, comparing original vs repaired structures to evaluate semantic preservation.
-3. **Ephemeral Docker Sandbox (`src/sandbox`)**: Spawns isolated PostgreSQL container instances (`postgres:15-alpine`) to test candidate fixes against seed schemas and real queries in sub-second cycles without polluting staging environments.
-4. **Deterministic Risk Gate (`src/gate`)**: Evaluates candidate patches against strict structural floors:
-   - **Hard Gate ($C_{\text{AST}} \ge 0.80$)**: Requires structural AST similarity $\ge 80\%$ to block hallucinated or destructive query alterations.
-   - **Tier 1 Autonomous ($\le 20\%$ Risk)**: Safely merges and commits inline non-breaking repairs (e.g., unambiguous column aliasing).
-   - **Tier 2 Bounded Candidate ($20\% - 60\%$ Risk)**: Emits verified suggested patches to pull requests with full audit diffs.
-   - **Tier 3 Rejection ($> 60\%$ Risk)**: Halts pipeline, alerts on-call data engineers, and blocks CI.
-5. **Orchestrator & Ops UI (`src/orchestrator`, `src/dashboard`)**: Exposes FastAPI endpoints for webhook triggers, posts PR status checks and inline comments via PyGithub, and provides a Streamlit operational dashboard.
+---
+
+## 2. 4-Stage Architecture
 
 ```mermaid
-flowchart TD
-    A[Upstream Schema Drift / dbt Failure] --> B[DriftOps Detector]
-    B --> C[Candidate Patch Synthesis & AST Compilation]
-    C --> D[Ephemeral Docker Sandbox]
-    D -->|Sandbox Execution Succeeded| E[Risk Gate Engine]
-    D -->|Sandbox Execution Failed| X[Discard Candidate]
-    E --> F{AST Floor Check >= 0.80}
-    F -->|No| R[Reject: Exceeds Risk Floor]
-    F -->|Yes| G{Risk Score Evaluation}
-    G -->|Risk <= 0.20| H[Tier 1: Autonomous Auto-Repair]
-    G -->|0.20 < Risk <= 0.60| I[Tier 2: Bounded PR Suggestion]
-    G -->|Risk > 0.60| J[Tier 3: Block & Escalate]
+flowchart LR
+    A[Stage 1: Dual-Mode Detection<br/>Preflight Diff + FastAPI Webhook] --> B[Stage 2: AST Repair & Confidence<br/>sqlglot + C_AST Scoring]
+    B --> C[Stage 3: Docker Shadow Sandbox<br/>PostgreSQL 15 + dbt test]
+    C --> D[Stage 4: Safety Gates & GitOps<br/>Tier 1 / 2 / 3 Routing + PR / Issue]
 ```
+
+1. **Stage 1 — Dual-Mode Drift Detection (`src/detector/`)**:
+   - **Proactive Pre-flight (`preflight.py`)**: Compares live PostgreSQL `information_schema` metadata against stored baseline manifests before dbt runs.
+   - **Reactive Webhook (`webhook_server.py`)**: FastAPI `/api/v1/webhook/failure` endpoint ingesting dbt/PostgreSQL runtime errors and mapping them into the 7-Class Taxonomy.
+2. **Stage 2 — AST SQL Repair & Confidence Scoring (`src/compiler/`)**:
+   - Uses `sqlglot` (`ast_parser.py` + `synthesizer.py`) to rewrite SQL projections cleanly while enforcing structural safety rules (`rules.py`).
+   - Computes structural confidence: $C_{\text{AST}} = 0.4 \cdot S_{\text{name}} + 0.4 \cdot T_{\text{compat}} + 0.2 \cdot I_{\text{catalog}}$.
+3. **Stage 3 — Ephemeral Docker Sandbox (`src/sandbox/`)**:
+   - Provisions temporary isolated `postgres:15-alpine` containers via the Docker SDK (`container_manager.py`), seeds schemas, builds candidate views, and runs `dbt test` (`dbt_runner.py`) to compute test failure ratio $F_{\text{tests}}$.
+4. **Stage 4 — Safety Gates, Risk Engine & GitOps Remediation (`src/gate/`, `src/remediation/`)**:
+   - Validates 3 Hard Gates ($F_{\text{tests}} == 0.0$, $C_{\text{AST}} \ge 0.80$, `ast_rule_valid == True`) and calculates Composite Risk $R = 0.5 \cdot D_{\text{impact}} + 0.5 \cdot (1 - C_{\text{AST}})$.
+   - Dispatches isolated Git branches/commits (`git_ops.py`) and GitHub PRs or escalation issues (`github_client.py`).
 
 ---
 
-## 2. Repository Scaffolding
+## 3. 7-Class Failure Taxonomy & Tier Routing
 
-```text
-driftops/
-├── src/
-│   ├── __init__.py           # Package root & metadata
-│   ├── config.py             # Pydantic BaseSettings environment validation
-│   ├── compiler/             # SQL parsing, AST representation, sqlglot & dbt integration
-│   │   └── __init__.py
-│   ├── sandbox/              # Docker container management & ephemeral Postgres sandbox
-│   │   └── __init__.py
-│   ├── gate/                 # Verification, AST floor evaluation & risk tiers
-│   │   └── __init__.py
-│   ├── detector/             # Schema drift detection & failure diagnostics
-│   │   └── __init__.py
-│   ├── orchestrator/         # FastAPI webhooks & GitHub PR coordination
-│   │   └── __init__.py
-│   └── dashboard/            # Streamlit operations dashboard
-│       └── __init__.py
-├── tests/
-│   ├── __init__.py
-│   └── test_config.py        # Configuration and threshold test suite
-├── testbed/                  # Sandbox test seeds, fixtures, and repro projects
-├── .env.example              # Template environment variables
-├── .env                      # Local runtime environment file (git-ignored)
-├── .gitignore                # Comprehensive ignore rules
-├── requirements.txt          # Python dependencies
-└── README.md                 # Project documentation & quickstart
-```
+| Class | Failure Type | Real-World Drift Example | AST Repair Strategy | Routed Execution Tier |
+| :--- | :--- | :--- | :--- | :--- |
+| **Class 1** | Column Rename | `customer_phone` $\rightarrow$ `contact_number` | Aliases replacement column (`contact_number AS customer_phone`) | **Tier 1 (Auto-Fix)** / **Tier 2** (if high blast radius) |
+| **Class 2A** | Type Widening | `INT` $\rightarrow$ `BIGINT` | Lossless explicit `CAST(col AS BIGINT)` | **Tier 1 (Auto-Fix)** |
+| **Class 2B** | Type Narrowing | `VARCHAR` $\rightarrow$ `INTEGER` | Narrowing `CAST` + mandatory human review override | **Tier 2 (Assist)** |
+| **Class 3** | Column Drop / Add | `legacy_fax_number` dropped upstream | Safe `NULL AS legacy_fax_number` contract placeholder | **Tier 2 (Assist)** |
+| **Class 4** | Nullability Shift | `email` tightened to `NOT NULL` | Safe fallback wrapper (`COALESCE(email, '') AS email`) | **Tier 2 (Assist)** |
+| **Class 5** | Model / Table Rename | `raw_customers` $\rightarrow$ `customers_v2` | Rewrites `FROM`/`JOIN` relations & Jinja `ref()` macros | **Tier 1 (Auto-Fix)** |
+| **Class 6** | Semantic Shift | Altered `WHERE` clause or formula | Refuses AST mutation to prevent silent logic corruption | **Tier 3 (Fallback)** |
+| **Class 7** | Grain / Key Violation | Duplicate primary key rows ($F_{\text{tests}} > 0$) | Hard Gate 1 failure blocks build & escalates via Issue | **Tier 3 (Fallback)** |
 
 ---
 
-## 3. Quickstart & Installation
+## 4. Quickstart & Commands
 
-Follow the steps below to initialize and verify the local development environment.
-
-### Step 1: Clone Repository & Navigate to Workspace
-```bash
-git clone https://github.com/your-org/driftops.git
-cd driftops
-```
-
-### Step 2: Initialize Virtual Environment
-
-**Linux / macOS:**
-```bash
-python3 -m venv venv
-source venv/bin/activate
-```
-
-**Windows (PowerShell):**
+### Setup Environment (Windows PowerShell)
 ```powershell
 python -m venv venv
 .\venv\Scripts\Activate.ps1
-```
-
-**Windows (Command Prompt):**
-```cmd
-python -m venv venv
-venv\Scripts\activate.bat
-```
-
-### Step 3: Install Core Dependencies
-Ensure pip is current, then install all project requirements:
-```bash
-pip install --upgrade pip
 pip install -r requirements.txt
-```
-
-### Step 4: Configure Environment Variables
-Copy `.env.example` to `.env` and adjust credentials as required:
-```bash
-# Linux / macOS
-cp .env.example .env
-
-# Windows (PowerShell)
 Copy-Item .env.example -Destination .env
-
-# Windows (Command Prompt)
-copy .env.example .env
 ```
 
-### Step 5: Execute Test Suite
-Confirm the environment and configuration module pass all verification tests:
-```bash
+### Run Verification Test Suite (`pytest`)
+```powershell
 pytest -v
-# or via CLI runner:
+# or via CLI:
 python main.py --run-tests
 ```
 
-### Step 6: Run Live DriftOps Demonstrator
-Execute the live end-to-end Column Rename (`customer_phone` -> `contact_number`) repair gate:
-```bash
-python main.py --demo-class1
+### Run CLI Demonstrator
+```powershell
+# Inspect all CLI flags:
+python main.py --help
+
+# Run all 7 failure classes sequentially (simulated sandbox + dry-run GitOps):
+python main.py --demo-all --mock-sandbox
+
+# Run Proactive Pre-flight & Reactive Webhook demos:
+python main.py --demo-preflight --mock-sandbox
+python main.py --demo-webhook --mock-sandbox
+```
+
+### Launch Interactive Streamlit Dashboard
+```powershell
+python main.py --dashboard
+# or directly:
+streamlit run dashboard/app.py
 ```
 
 ---
 
-## 4. Environment Variables Reference
+## 5. Project Structure
 
-| Variable | Type | Default | Description |
-| :--- | :--- | :--- | :--- |
-| `POSTGRES_HOST` | `str` | `localhost` | PostgreSQL host for target database or local proxy. |
-| `POSTGRES_PORT` | `int` | `5432` | PostgreSQL listener port (1 - 65535). |
-| `POSTGRES_USER` | `str` | `postgres` | Database username. |
-| `POSTGRES_PASSWORD` | `str` | `postgres` | Database password. |
-| `POSTGRES_DB` | `str` | `driftops_db` | Primary database name. |
-| `DOCKER_SOCKET` | `str` | `unix:///var/run/docker.sock` | Socket path or named pipe for Docker daemon communication. |
-| `SANDBOX_POSTGRES_IMAGE`| `str`| `postgres:15-alpine` | Lightweight Docker image for ephemeral sandbox containers. |
-| `HARD_GATE_C_AST_FLOOR` | `float`| `0.80` | Hard gate: minimum structural AST similarity score ($0.0 - 1.0$). |
-| `TIER_1_MAX_RISK` | `float`| `0.20` | Tier 1 ceiling: upper risk threshold for autonomous repairs ($0.0 - 1.0$). |
-| `TIER_2_MAX_RISK` | `float`| `0.60` | Tier 2 ceiling: upper risk threshold for bounded candidate review ($0.0 - 1.0$). |
-| `GITHUB_TOKEN` | `str` | `mock_token` | GitHub API token for check runs and PR review comments. |
-| `LOG_LEVEL` | `str` | `INFO` | Application log verbosity (`DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL`). |
-
----
-
-## 5. Development Roadmap (Mid-1 Evaluation Milestone)
-
-- [x] **Step 1:** Foundation setup, Pydantic settings, environment scaffolding, and directory layout.
-- [x] **Step 2:** Target PostgreSQL warehouse simulator and dbt-core testbed (`docker-compose.yml`, `testbed/`).
-- [x] **Step 3:** AST Parsing Engine, Structural Confidence Calculator ($C_{\text{AST}}$), and AST Rule Validator (`src/compiler/`).
-- [x] **Step 4:** Ephemeral Docker sandbox lifecycle and verification harness (`src/sandbox/`).
-- [x] **Step 5:** Deterministic risk gating algorithms and threshold enforcement (`src/gate/`).
-- [x] **Step 6:** End-to-end pipeline orchestrator (`src/orchestrator/`), CLI demonstrator (`main.py`), and E2E verification (`tests/test_e2e.py`).
-- [ ] **Step 7:** FastAPI CI/CD webhook orchestrator & GitHub PR integration (`src/orchestrator/`).
-- [ ] **Step 8:** Operations telemetry dashboard in Streamlit (`src/dashboard/`).
+```text
+driftops-core/
+├── main.py                      # Unified CLI orchestrator & dashboard launcher
+├── requirements.txt             # Project dependencies
+├── dashboard/
+│   ├── __init__.py
+│   └── app.py                   # Multi-tab Dual-Mode Streamlit UI + Session Audit Log
+├── src/
+│   ├── config.py                # Pydantic settings & risk gate thresholds
+│   ├── compiler/                # sqlglot AST parser, C_AST calculator, rules & synthesizer
+│   ├── detector/                # Proactive pre-flight diff engine & FastAPI webhook server
+│   ├── sandbox/                 # Docker PostgreSQL 15 container manager & dbt test runner
+│   ├── gate/                    # Hard safety gates, class overrides, D_impact & tier engine
+│   ├── orchestrator/            # End-to-end pipeline & pre-flight runner
+│   └── remediation/             # Git branch/diff generator & GitHub PR/Issue REST client
+├── testbed/                     # PostgreSQL init SQL & dbt-core verification project
+└── tests/                       # Comprehensive unit & E2E integration test suite
+```
 
 ---
 
-## 6. Continuous Integration & Quality Assurance
+## 6. Project Contributors
 
-DriftOps utilizes an automated GitHub Actions CI pipeline executing across Python 3.10 and 3.11 runtimes:
-- Multi-version matrix testing on `ubuntu-latest`.
-- Compile-time syntax validation (`compileall`) across all source and test modules.
-- Full unit and integration verification via `pytest`.
-- Automated smoke testing of the end-to-end CLI orchestrator (`python main.py --demo-class1`).
-
-For in-depth architecture details and local testing instructions, refer to the [CI/CD Pipeline Guide](docs/CI_CD_PIPELINE.md).
-
----
-
-## 7. Project Contributors
-
-| Name | Role / Area | GitHub / Email |
+| Name | Role / Area | GitHub / Contact |
 | :--- | :--- | :--- |
 | **Huzaifa** | Core Pipeline Orchestrator, Decision Engine, Risk Gates | [@HUZAIFA23901](https://github.com/HUZAIFA23901) |
 | **Zeeshan Sajid** | AST Parser, SQLGlot Transforms, End-to-End CLI | [@zeeshansajid361](https://github.com/zeeshansajid361) |
-| **Adnan** | UC-08 Evaluate Risk Gate ($C_{\text{AST}}$, $D_{\text{impact}}$, $R$), Execution Tiers & CI/CD Pipeline | [adnanfreelancer75500@gmail.com](mailto:adnanfreelancer75500@gmail.com) |
-
-Detailed contributor breakdown and milestone records are maintained in [CONTRIBUTORS.md](CONTRIBUTORS.md).
-
-
-cd D:\driftops-core
-.\venv\Scripts\Activate.ps1
+| **Adnan** | UC-08 Risk Gate ($C_{\text{AST}}$, $D_{\text{impact}}$, $R$), Execution Tiers & CI/CD | [adnanfreelancer75500@gmail.com](mailto:adnanfreelancer75500@gmail.com) |

@@ -462,6 +462,13 @@ def run_pytest_suite() -> int:
     return proc.returncode
 
 
+def run_streamlit_dashboard() -> int:
+    """Launch the interactive DriftOps Streamlit dashboard."""
+    print(f"\n{BOLD}{CYAN}>>> Launching DriftOps Interactive Streamlit Dashboard (dashboard/app.py)...{RESET}\n")
+    proc = subprocess.run([sys.executable, "-m", "streamlit", "run", "dashboard/app.py"])
+    return proc.returncode
+
+
 def main() -> None:
     """Entry point for DriftOps CLI."""
     parser = argparse.ArgumentParser(
@@ -505,6 +512,11 @@ def main() -> None:
         help="Execute live Git branch/commit and GitHub REST remediation instead of safe dry-run mode",
     )
     parser.add_argument(
+        "--dashboard",
+        action="store_true",
+        help="Launch the interactive DriftOps Streamlit observability dashboard",
+    )
+    parser.add_argument(
         "--run-tests",
         action="store_true",
         help="Execute full pytest test suite across all modules",
@@ -520,6 +532,7 @@ def main() -> None:
         args.demo_all,
         args.demo_preflight,
         args.demo_webhook,
+        args.dashboard,
         args.run_tests,
     ])
 
@@ -541,6 +554,11 @@ def main() -> None:
 
     if args.demo_webhook:
         run_webhook_demo(use_mock_sandbox=args.mock_sandbox)
+
+    if args.dashboard:
+        exit_code = run_streamlit_dashboard()
+        if exit_code != 0:
+            sys.exit(exit_code)
 
     if args.run_tests:
         exit_code = run_pytest_suite()

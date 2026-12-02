@@ -20,7 +20,7 @@ docker>=7.0.0
 PyGithub>=2.1.1
 
 # Observability & Ops Dashboard
-streamlit>=1.31.0
+streamlit>=1.32.0
 
 # PostgreSQL Driver
 psycopg2-binary>=2.9.9
@@ -35,3 +35,13 @@ jaro-winkler>=2.0.0
 pydantic>=2.6.0
 pydantic-settings>=2.1.0
 python-dotenv>=1.0.0
+
+
+# 1. Poora test suite run karein
+pytest -v
+
+# 2. CLI se saari 7 classes aur dual-mode demos check karein
+python main.py --demo-all --mock-sandbox
+
+# 3. Interactive Streamlit Dashboard launch karein
+python main.py --dashboard

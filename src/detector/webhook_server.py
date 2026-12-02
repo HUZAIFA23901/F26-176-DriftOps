@@ -205,6 +205,8 @@ def default_pipeline_dispatcher(
             "reasons": pipeline_result.get("reasons", []),
             "patched_sql": pipeline_result.get("patched_sql", ""),
             "c_ast": pipeline_result.get("c_ast", 0.0),
+            "git_patch": pipeline_result.get("git_patch"),
+            "remediation": pipeline_result.get("remediation"),
         }
     except Exception as exc:
         return {
