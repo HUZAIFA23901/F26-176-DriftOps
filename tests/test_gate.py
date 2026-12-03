@@ -468,3 +468,34 @@ def test_hard_gates_and_overrides_take_precedence_over_risk():
     )
     assert override.risk_score == 1.0
     assert override.tier == ExecutionTier.TIER_2_ASSIST
+
+
+def test_gate_boundary_and_degenerate_inputs():
+    """Verify edge cases for degenerate floor, negative downstream count, and override normalization."""
+    from src.gate import (
+        DEFAULT_C_AST_FLOOR,
+        DEFAULT_N_SAT,
+        MANDATORY_OVERRIDE_CLASSES,
+        check_class_override,
+        evaluate_hard_gates,
+    )
+
+    assert DEFAULT_C_AST_FLOOR == 0.80
+    assert DEFAULT_N_SAT == 10
+    assert "column_drop" in MANDATORY_OVERRIDE_CLASSES
+
+    # Degenerate c_ast_floor == 1.0 should not divide by zero
+    assert calculate_u_ast(1.0, c_ast_floor=1.0) == 0.0
+    assert calculate_u_ast(0.95, c_ast_floor=1.0) == 1.0
+
+    # Negative downstream model counts clamp cleanly to 0.0
+    assert calculate_d_impact(-3) == 0.0
+
+    # Whitespace/case normalization and empty string handling
+    assert check_class_override("  Column_Drop  ") is True
+    assert check_class_override("") is False
+
+    # Simultaneous hard gate violations report all three reasons
+    passed, reasons = evaluate_hard_gates(f_tests=0.2, c_ast=0.5, ast_rule_valid=False)
+    assert passed is False
+    assert len(reasons) == 3
