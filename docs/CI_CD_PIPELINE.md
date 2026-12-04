@@ -37,3 +37,11 @@ python main.py --demo-preflight --mock-sandbox
 python main.py --demo-webhook --mock-sandbox
 python -c "import dashboard.app; print('Dashboard loaded successfully')"
 ```
+
+---
+
+## 4. Runner Notes & Troubleshooting
+
+- **Mock Sandbox Flag (`--mock-sandbox`)**: GitHub-hosted `ubuntu-latest` runners execute CLI smoke checks without requiring an external Docker Compose database stack; `--mock-sandbox` exercises the full orchestrator and risk gate pipeline deterministically.
+- **Temporary Git Identity**: `tests/test_git_ops.py` creates isolated local commits; ensure `git config user.name` and `git config user.email` are set before running locally.
+- **Targeted Risk Gate Verification**: Run `pytest tests/test_gate.py -v` to validate UC-08 hard gates, normalized risk formulas, and tier routing policies in isolation.
