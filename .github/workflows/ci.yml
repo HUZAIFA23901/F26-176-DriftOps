@@ -49,3 +49,4 @@ jobs:
         run: |
           python -m compileall -q src/ dashboard/ tests/ main.py
           python -c "import dashboard.app; print('Dashboard loaded successfully')"
+          python -c "from src.gate import evaluate_patch_tier, ExecutionTier; assert evaluate_patch_tier(0.0, 0.95, True, 1).tier == ExecutionTier.TIER_1_AUTO_FIX; print('Gate sanity check passed')"
