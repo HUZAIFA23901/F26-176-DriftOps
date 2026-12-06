@@ -156,7 +156,8 @@ def execute_github_remediation(
 
     Routing logic based on pipeline_result["tier"]:
     - TIER_1_AUTO_FIX: Opens PR labeled 'driftops-auto-fix' with auto_merged=True (action_type='PR_AUTO_MERGED').
-    - TIER_2_ASSIST: Opens PR labeled 'driftops-assist-review' (action_type='PR_ASSIST_OPENED').
+    - TIER_2_ASSIST: Opens PR labeled 'driftops-assist-review' (action_type='PR_ASSIST_OPENED'),
+      or an Issue (action_type='ISSUE_ASSIST_REQUESTED') when there is no patch diff to propose.
     - TIER_3_FALLBACK: Opens Issue labeled 'driftops-escalation' (action_type='ISSUE_ESCALATED').
 
     Args:
@@ -197,6 +198,21 @@ def execute_github_remediation(
             "base": base_branch,
             "labels": labels,
             "auto_merged": True,
+        }
+    elif tier == "TIER_2_ASSIST" and not (git_patch and git_patch.unified_diff):
+        # Tier 2 with no automated patch (e.g. nullability loosened with no
+        # engineer-chosen default): there is no branch to open a PR from, so
+        # request review through an Issue instead.
+        action_type = "ISSUE_ASSIST_REQUESTED"
+        auto_merged = False
+        labels = ["driftops-assist-review"]
+        title = f"[DriftOps Assist] Human decision needed for {failure_class} in {model_name}"
+        api_endpoint = f"https://api.github.com/repos/{target_repo}/issues"
+        simulated_url = f"https://github.com/{target_repo}/issues/103"
+        payload = {
+            "title": title,
+            "body": body_markdown,
+            "labels": labels,
         }
     elif tier == "TIER_2_ASSIST":
         action_type = "PR_ASSIST_OPENED"

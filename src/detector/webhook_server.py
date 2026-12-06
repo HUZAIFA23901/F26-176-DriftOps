@@ -9,12 +9,17 @@ Project ID: F26-176-DriftOps
 Module: src/detector/webhook_server.py
 """
 
-from contextlib import asynccontextmanager
+from contextlib import contextmanager
+import hmac
 import re
-from typing import Any, Callable, Dict, Tuple
+from typing import Any, Callable, Dict, Iterator, Optional, Tuple
 
-from fastapi import Depends, FastAPI, status
+from fastapi import Depends, FastAPI, Header, HTTPException, status
 from pydantic import BaseModel, Field
+
+from src.config import get_settings
+
+WEBHOOK_SECRET_HEADER = "X-DriftOps-Secret"
 
 
 class WebhookFailurePayload(BaseModel):
@@ -50,7 +55,7 @@ def parse_dbt_postgres_error(error_message: str) -> Tuple[str, Dict[str, Any]]:
     3. Type mismatch:
        column "<col>" is of type <target_type> but expression is of type <source_type>
        or cannot cast type <source_type> to <target_type>
-       -> ("type_shift", {"column_name": col, "source_type": source_type, "target_type": target_type})
+       -> ("type_shift", {"column_name": col, "baseline_type": <contract type>, "live_type": <new upstream type>})
     4. Nullability constraint:
        null value in column "<col>" ... violates not-null constraint
        -> ("nullability", {"column_name": col})
@@ -109,10 +114,16 @@ def parse_dbt_postgres_error(error_message: str) -> Tuple[str, Dict[str, Any]]:
         re.IGNORECASE,
     )
     if type_mismatch_match:
+        # The column's declared type is the contract (baseline); the expression's
+        # type is what upstream now delivers (live).
+        baseline_t = type_mismatch_match.group("target_type")
+        live_t = type_mismatch_match.group("source_type")
         return "type_shift", {
             "column_name": type_mismatch_match.group("col"),
-            "source_type": type_mismatch_match.group("source_type"),
-            "target_type": type_mismatch_match.group("target_type"),
+            "baseline_type": baseline_t,
+            "live_type": live_t,
+            "source_type": baseline_t,
+            "target_type": live_t,
         }
 
     # Pattern 3B: Type mismatch (cannot cast type X to Y)
@@ -125,10 +136,16 @@ def parse_dbt_postgres_error(error_message: str) -> Tuple[str, Dict[str, Any]]:
         # Check if a column name is mentioned in quotes in the message
         col_match = re.search(r'column\s+["\'](?P<col>[^"\']+)["\']', raw_msg, re.IGNORECASE)
         col_name = col_match.group("col") if col_match else ""
+        # "cannot cast type X to Y": X is what the column now is (live),
+        # Y is the type the model expects (baseline).
+        baseline_t = cannot_cast_match.group("target_type")
+        live_t = cannot_cast_match.group("source_type")
         return "type_shift", {
             "column_name": col_name,
-            "source_type": cannot_cast_match.group("source_type"),
-            "target_type": cannot_cast_match.group("target_type"),
+            "baseline_type": baseline_t,
+            "live_type": live_t,
+            "source_type": baseline_t,
+            "target_type": live_t,
         }
 
     # Pattern 4: Nullability constraint
@@ -175,53 +192,90 @@ def parse_dbt_postgres_error(error_message: str) -> Tuple[str, Dict[str, Any]]:
     }
 
 
-def default_pipeline_dispatcher(
-    payload: WebhookFailurePayload,
-    detected_class: str,
-    extracted_payload: Dict[str, Any],
-) -> Dict[str, Any]:
-    """Default pipeline dispatcher routing failures to src.orchestrator.runner."""
-    from src.orchestrator.runner import run_drift_repair_pipeline
+def make_pipeline_dispatcher(
+    mock_sandbox_result: Optional[Dict[str, Any]] = None,
+) -> Callable[..., Dict[str, Any]]:
+    """Build a dispatcher that routes failures to src.orchestrator.runner.
 
-    old_col = extracted_payload.get("old_col", "")
-    new_col = extracted_payload.get("new_col", "")
-    mock_sandbox = payload.metadata.get("mock_sandbox_result") if payload.metadata else None
+    The sandbox mock can only be injected server-side (tests, local demos).
+    It is never read from the request body, so a caller cannot skip
+    shadow verification.
+    """
 
-    try:
-        pipeline_result = run_drift_repair_pipeline(
-            broken_sql=payload.failed_sql,
-            old_column=old_col,
-            new_column=new_col,
-            model_name=payload.model_name,
-            n_downstream=payload.downstream_count,
-            failure_class=detected_class,
-            payload=extracted_payload,
-            mock_sandbox_result=mock_sandbox,
-        )
-        return {
-            "tier": pipeline_result.get("tier", "TIER_3_FALLBACK"),
-            "risk_score": pipeline_result.get("risk_score", 1.0),
-            "hard_gates_passed": pipeline_result.get("hard_gates_passed", False),
-            "reasons": pipeline_result.get("reasons", []),
-            "patched_sql": pipeline_result.get("patched_sql", ""),
-            "c_ast": pipeline_result.get("c_ast", 0.0),
-            "git_patch": pipeline_result.get("git_patch"),
-            "remediation": pipeline_result.get("remediation"),
-        }
-    except Exception as exc:
-        return {
-            "tier": "TIER_3_FALLBACK",
-            "risk_score": 1.0,
-            "hard_gates_passed": False,
-            "reasons": [f"Pipeline execution error: {exc}"],
-            "patched_sql": "",
-            "c_ast": 0.0,
-        }
+    def dispatcher(
+        payload: WebhookFailurePayload,
+        detected_class: str,
+        extracted_payload: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        from src.orchestrator.runner import run_drift_repair_pipeline
+
+        old_col = extracted_payload.get("old_col", "")
+        new_col = extracted_payload.get("new_col", "")
+
+        try:
+            pipeline_result = run_drift_repair_pipeline(
+                broken_sql=payload.failed_sql,
+                old_column=old_col,
+                new_column=new_col,
+                model_name=payload.model_name,
+                n_downstream=payload.downstream_count,
+                failure_class=detected_class,
+                payload=extracted_payload,
+                mock_sandbox_result=mock_sandbox_result,
+            )
+            return {
+                "tier": pipeline_result.get("tier", "TIER_3_FALLBACK"),
+                "risk_score": pipeline_result.get("risk_score", 1.0),
+                "hard_gates_passed": pipeline_result.get("hard_gates_passed", False),
+                "reasons": pipeline_result.get("reasons", []),
+                "patched_sql": pipeline_result.get("patched_sql", ""),
+                "c_ast": pipeline_result.get("c_ast", 0.0),
+                "git_patch": pipeline_result.get("git_patch"),
+                "remediation": pipeline_result.get("remediation"),
+            }
+        except Exception as exc:
+            return {
+                "tier": "TIER_3_FALLBACK",
+                "risk_score": 1.0,
+                "hard_gates_passed": False,
+                "reasons": [f"Pipeline execution error: {exc}"],
+                "patched_sql": "",
+                "c_ast": 0.0,
+            }
+
+    return dispatcher
+
+
+# Production dispatcher: always runs the real shadow sandbox.
+default_pipeline_dispatcher = make_pipeline_dispatcher(mock_sandbox_result=None)
 
 
 def get_pipeline_dispatcher() -> Callable[..., Dict[str, Any]]:
     """Dependency provider for pipeline dispatcher."""
     return default_pipeline_dispatcher
+
+
+def verify_webhook_secret(
+    x_driftops_secret: Optional[str] = Header(default=None, alias=WEBHOOK_SECRET_HEADER),
+) -> None:
+    """Reject requests that do not carry the configured shared secret.
+
+    Fails closed: if DRIFTOPS_WEBHOOK_SECRET is not configured, every request
+    is refused rather than accepted unauthenticated.
+    """
+    expected = get_settings().DRIFTOPS_WEBHOOK_SECRET
+    if not expected:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Webhook secret is not configured (set DRIFTOPS_WEBHOOK_SECRET).",
+        )
+    if not x_driftops_secret or not hmac.compare_digest(
+        x_driftops_secret.encode("utf-8"), expected.encode("utf-8")
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=f"Missing or invalid {WEBHOOK_SECRET_HEADER} header.",
+        )
 
 
 # ==============================================================================
@@ -251,6 +305,7 @@ def health_check() -> Dict[str, str]:
 )
 def handle_pipeline_failure_webhook(
     payload: WebhookFailurePayload,
+    _auth: None = Depends(verify_webhook_secret),
     dispatcher: Callable[..., Dict[str, Any]] = Depends(get_pipeline_dispatcher),
 ) -> WebhookResponse:
     """Ingest pipeline failure alert, classify error log, and dispatch repair gate."""
@@ -269,3 +324,34 @@ def handle_pipeline_failure_webhook(
         extracted_payload=extracted_payload,
         decision_summary=decision_summary,
     )
+
+
+@contextmanager
+def local_simulation_client(
+    mock_sandbox_result: Optional[Dict[str, Any]] = None,
+) -> Iterator[Tuple[Any, Dict[str, str]]]:
+    """In-process client for the CLI demo and dashboard simulation.
+
+    Calls the app directly (no network), sends the configured secret when one
+    exists, and only bypasses the secret check when none is configured, since
+    the call never leaves this process. A sandbox mock, if any, is injected
+    server-side through the dispatcher dependency, never through the request.
+
+    Yields:
+        (TestClient, headers) to use for POST /api/v1/webhook/failure.
+    """
+    from fastapi.testclient import TestClient
+
+    previous = dict(app.dependency_overrides)
+    secret = get_settings().DRIFTOPS_WEBHOOK_SECRET
+    headers: Dict[str, str] = {WEBHOOK_SECRET_HEADER: secret} if secret else {}
+    try:
+        app.dependency_overrides[get_pipeline_dispatcher] = lambda: make_pipeline_dispatcher(
+            mock_sandbox_result
+        )
+        if not secret:
+            app.dependency_overrides[verify_webhook_secret] = lambda: None
+        yield TestClient(app), headers
+    finally:
+        app.dependency_overrides.clear()
+        app.dependency_overrides.update(previous)

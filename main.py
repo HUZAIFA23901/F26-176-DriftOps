@@ -70,8 +70,9 @@ def describe_drift(res: Dict[str, Any]) -> str:
         detail = ", ".join(parts) if parts else (f"Dropped '{old_col}'" if old_col else "Column set mutated")
         return f"Class 3 (column_drop_add): {detail}"
     elif norm_class in ("nullability", "nullability_shift", "class4_nullability", "class_4", "class4", "nullability_change"):
-        default_val = payload.get("default_value", "''")
-        return f"Class 4 (nullability): '{col_name}' changed to NOT NULL (default: {default_val})"
+        default_val = payload.get("default_value")
+        suffix = f" (engineer default: {default_val})" if default_val else " (no automated default)"
+        return f"Class 4 (nullability): '{col_name}' loosened to NULLABLE{suffix}"
     elif norm_class in ("model_rename", "class5_model_rename", "class_5", "class5", "table_rename"):
         old_m = payload.get("old_model_name") or payload.get("old_table_name") or ""
         new_m = payload.get("new_model_name") or payload.get("new_table_name") or ""
@@ -114,7 +115,15 @@ def format_runlog(res: Dict[str, Any]) -> str:
     risk_score = res.get("risk_score", 0.0)
 
     tier = res.get("tier", "TIER_3_FALLBACK")
-    if tier == "TIER_1_AUTO_FIX":
+    no_patch = res.get("patch_synthesized", True) is False
+    if no_patch:
+        sandbox_str = "SKIPPED (no candidate patch to verify)"
+        reasons_list = res.get("reasons", [])
+        gates_str = f"{YELLOW}NOT EVALUATED: {'; '.join(reasons_list)}{RESET}"
+
+    if no_patch and tier == "TIER_2_ASSIST":
+        decision_str = f"{YELLOW}TIER 2 (ASSIST) -> No automated patch; Assist Issue opened for an engineer{RESET}"
+    elif tier == "TIER_1_AUTO_FIX":
         decision_str = f"{GREEN}TIER 1 (AUTO-FIX) -> Auto-Merged to Staging Branch{RESET}"
     elif tier == "TIER_2_ASSIST":
         decision_str = f"{YELLOW}TIER 2 (ASSIST) -> Candidate Patch PR Emitted for Human Review{RESET}"
@@ -139,7 +148,7 @@ def format_runlog(res: Dict[str, Any]) -> str:
                    DRIFTOPS ENGINE RUNLOG                       
 ===============================================================
 [1] DRIFT DETECTED     : {drift_desc}
-[2] AST PATCH GENERATED: {patched_sql}
+[2] AST PATCH GENERATED: {"(none: human decision required)" if no_patch else patched_sql}
 [3] C_AST SCORE        : {c_ast:.2f} (S_name={s_name:.2f}, T_compat={t_compat:.2f}, I_catalog={i_catalog:.2f})
 [4] AST RULES VALID    : {ast_rules_str}
 [5] SANDBOX EXECUTION  : {sandbox_str}
@@ -188,7 +197,7 @@ def run_class_demo(
         )
     elif class_num == 2:
         # Class 2: Narrowing Type Shift
-        print(f"\n{BOLD}{CYAN}>>> [Scenario: Class 2] Narrowing Type Shift (loyalty_tier: VARCHAR -> INTEGER)...{RESET}\n")
+        print(f"\n{BOLD}{CYAN}>>> [Scenario: Class 2] Type Shift (loyalty_tier upstream VARCHAR -> INTEGER; cast back to VARCHAR)...{RESET}\n")
         broken_sql = "SELECT customer_id, loyalty_tier, email FROM raw.raw_customers"
         res = run_drift_repair_pipeline(
             broken_sql=broken_sql,
@@ -216,14 +225,14 @@ def run_class_demo(
         )
     elif class_num == 4:
         # Class 4: Nullability Shift
-        print(f"\n{BOLD}{CYAN}>>> [Scenario: Class 4] Nullability Constraint Shift (email became NOT NULL)...{RESET}\n")
+        print(f"\n{BOLD}{CYAN}>>> [Scenario: Class 4] Nullability Loosened (email: NOT NULL -> NULLABLE, no auto default)...{RESET}\n")
         broken_sql = "SELECT id AS customer_id, email FROM raw.raw_customers"
         res = run_drift_repair_pipeline(
             broken_sql=broken_sql,
             model_name="stg_customers",
             n_downstream=1,
             failure_class="nullability",
-            payload={"column_name": "email", "default_value": "''"},
+            payload={"column_name": "email"},
             mock_sandbox_result=mock_sandbox,
             remediate_dry_run=remediate_dry_run,
         )
@@ -346,7 +355,7 @@ def run_preflight_demo(
             columns={
                 "id": ColumnSchema("id", "integer"),
                 "customer_phone": ColumnSchema("customer_phone", "varchar"),
-                "email": ColumnSchema("email", "varchar", is_nullable=True),
+                "email": ColumnSchema("email", "varchar", is_nullable=False),
             },
         )
     }
@@ -357,7 +366,7 @@ def run_preflight_demo(
             columns={
                 "id": ColumnSchema("id", "integer"),
                 "cust_phone": ColumnSchema("cust_phone", "varchar"),
-                "email": ColumnSchema("email", "varchar", is_nullable=False),
+                "email": ColumnSchema("email", "varchar", is_nullable=True),
             },
         )
     }
@@ -400,13 +409,10 @@ def run_preflight_demo(
 
 def run_webhook_demo(use_mock_sandbox: bool = False) -> int:
     """Execute Reactive Webhook Interceptor demo."""
-    from fastapi.testclient import TestClient
-    from src.detector.webhook_server import app
+    from src.detector.webhook_server import local_simulation_client
 
     print(f"\n{BOLD}{CYAN}>>> Initiating DriftOps Reactive Webhook Interceptor Demo...{RESET}")
     print(f"{CYAN}Simulating incoming orchestration failure alert (Airflow/Prefect/CI) on POST /api/v1/webhook/failure...{RESET}\n")
-
-    client = TestClient(app)
 
     effective_mock = use_mock_sandbox or not is_docker_available()
     mock_sandbox = {"f_tests": 0.0, "total": 4, "passed": 4, "failed": 0, "port": 5433} if effective_mock else None
@@ -425,13 +431,16 @@ def run_webhook_demo(use_mock_sandbox: bool = False) -> int:
         ),
         "source_table": "raw.raw_customers",
         "downstream_count": 1,
-        "metadata": {"mock_sandbox_result": mock_sandbox} if mock_sandbox else {},
+        "metadata": {"orchestrator": "cli-demo"},
     }
 
     print(f"{BOLD}Simulated Error Message Ingested:{RESET}")
     print(f"{YELLOW}{req_body['error_message']}{RESET}\n")
 
-    response = client.post("/api/v1/webhook/failure", json=req_body)
+    # In-process call; any sandbox mock is injected server-side, never via the request body.
+    with local_simulation_client(mock_sandbox_result=mock_sandbox) as (client, headers):
+        response = client.post("/api/v1/webhook/failure", json=req_body, headers=headers)
+    response.raise_for_status()
     data = response.json()
 
     print(f"{BOLD}Webhook Ingestion Status : {GREEN}{data.get('status', 'processed').upper()}{RESET}")

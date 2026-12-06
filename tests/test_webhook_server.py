@@ -21,10 +21,14 @@ from fastapi.testclient import TestClient
 import pytest
 
 from src.detector.webhook_server import (
+    WEBHOOK_SECRET_HEADER,
     app,
     get_pipeline_dispatcher,
     parse_dbt_postgres_error,
 )
+from tests.conftest import TEST_WEBHOOK_SECRET
+
+AUTH = {WEBHOOK_SECRET_HEADER: TEST_WEBHOOK_SECRET}
 
 
 @pytest.fixture
@@ -79,8 +83,11 @@ def test_parse_type_mismatch_expression():
     failure_class, payload = parse_dbt_postgres_error(error)
     assert failure_class == "type_shift"
     assert payload["column_name"] == "order_id"
-    assert payload["source_type"] == "integer"
-    assert payload["target_type"] == "bigint"
+    # Column's declared type is the contract (baseline); the expression's type is live.
+    assert payload["baseline_type"] == "bigint"
+    assert payload["live_type"] == "integer"
+    assert payload["source_type"] == "bigint"
+    assert payload["target_type"] == "integer"
 
 
 def test_parse_type_mismatch_cannot_cast():
@@ -88,8 +95,9 @@ def test_parse_type_mismatch_cannot_cast():
     error = 'ERROR: cannot cast type varchar to integer in column "acc_balance"'
     failure_class, payload = parse_dbt_postgres_error(error)
     assert failure_class == "type_shift"
-    assert payload["source_type"] == "varchar"
-    assert payload["target_type"] == "integer"
+    # "cannot cast type varchar to integer": column is now varchar (live), model expects integer (baseline)
+    assert payload["baseline_type"] == "integer"
+    assert payload["live_type"] == "varchar"
 
 
 def test_parse_nullability_constraint():
@@ -168,7 +176,7 @@ def test_webhook_failure_endpoint_success(client):
             "metadata": {"orchestrator": "airflow", "run_id": "manual__2026-11-22"},
         }
 
-        response = client.post("/api/v1/webhook/failure", json=request_body)
+        response = client.post("/api/v1/webhook/failure", json=request_body, headers=AUTH)
         assert response.status_code == 200
 
         data = response.json()
@@ -206,14 +214,70 @@ def test_webhook_failure_endpoint_type_shift(client):
             "downstream_count": 3,
         }
 
-        response = client.post("/api/v1/webhook/failure", json=request_body)
+        response = client.post("/api/v1/webhook/failure", json=request_body, headers=AUTH)
         assert response.status_code == 200
 
         data = response.json()
         assert data["detected_class"] == "type_shift"
         assert data["extracted_payload"]["column_name"] == "order_id"
-        assert data["extracted_payload"]["source_type"] == "integer"
-        assert data["extracted_payload"]["target_type"] == "bigint"
+        assert data["extracted_payload"]["baseline_type"] == "bigint"
+        assert data["extracted_payload"]["live_type"] == "integer"
         assert data["decision_summary"]["tier"] == "TIER_2_ASSIST"
     finally:
         app.dependency_overrides.clear()
+
+
+# ==============================================================================
+# 4. Webhook Authentication & Sandbox-Bypass Hardening
+# ==============================================================================
+
+_MIN_BODY = {
+    "pipeline_id": "p1",
+    "model_name": "stg_customers",
+    "failed_sql": "SELECT id, customer_phone FROM raw.raw_customers",
+    "error_message": 'column "customer_phone" does not exist',
+}
+
+
+def test_webhook_rejects_missing_secret(client):
+    """Verify requests without the shared-secret header are rejected with 401."""
+    response = client.post("/api/v1/webhook/failure", json=_MIN_BODY)
+    assert response.status_code == 401
+
+
+def test_webhook_rejects_wrong_secret(client):
+    """Verify requests with a wrong shared secret are rejected with 401."""
+    response = client.post(
+        "/api/v1/webhook/failure", json=_MIN_BODY, headers={WEBHOOK_SECRET_HEADER: "wrong"}
+    )
+    assert response.status_code == 401
+
+
+def test_webhook_fails_closed_when_secret_unconfigured(client, monkeypatch):
+    """Verify the endpoint refuses all requests (503) when no secret is configured."""
+    from src.config import get_settings
+
+    monkeypatch.delenv("DRIFTOPS_WEBHOOK_SECRET", raising=False)
+    monkeypatch.setenv("DRIFTOPS_WEBHOOK_SECRET", "")
+    get_settings.cache_clear()
+    response = client.post("/api/v1/webhook/failure", json=_MIN_BODY, headers=AUTH)
+    assert response.status_code == 503
+
+
+def test_webhook_ignores_mock_sandbox_in_request_metadata(client, monkeypatch):
+    """Verify a caller cannot skip the shadow sandbox by sending a fake mock result."""
+    captured = {}
+
+    def fake_pipeline(**kwargs):
+        captured.update(kwargs)
+        return {"tier": "TIER_3_FALLBACK", "risk_score": 1.0, "hard_gates_passed": False}
+
+    import src.orchestrator.runner as runner_mod
+
+    monkeypatch.setattr(runner_mod, "run_drift_repair_pipeline", fake_pipeline)
+    body = dict(_MIN_BODY)
+    body["metadata"] = {"mock_sandbox_result": {"f_tests": 0.0, "total": 4, "passed": 4, "failed": 0}}
+
+    response = client.post("/api/v1/webhook/failure", json=body, headers=AUTH)
+    assert response.status_code == 200
+    assert captured["mock_sandbox_result"] is None

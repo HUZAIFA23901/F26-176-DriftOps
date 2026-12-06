@@ -192,7 +192,7 @@ def detect_schema_drift(
     1. column_rename: Column disappeared from baseline and appears in live with >=0.70 similarity.
     2. type_shift: Column exists in both schemas but data_type differs.
     3. column_drop_add: Columns dropped without rename match, or newly added columns.
-    4. nullability: Column changed from is_nullable=True to is_nullable=False.
+    4. nullability: Column loosened from NOT NULL (is_nullable=False) to NULLABLE (is_nullable=True).
     5. model_rename: Table missing in baseline, but live has a table with >=0.80 column overlap.
 
     Args:
@@ -356,6 +356,11 @@ def detect_schema_drift(
                         failure_class="type_shift",
                         payload={
                             "column_name": col_name,
+                            # baseline_type: the type downstream models were built against
+                            # live_type: the type the upstream column has now
+                            "baseline_type": b_col.data_type,
+                            "live_type": l_col.data_type,
+                            # Legacy keys kept for compatibility: source = baseline, target = live
                             "source_type": b_col.data_type,
                             "target_type": l_col.data_type,
                         },
@@ -363,13 +368,20 @@ def detect_schema_drift(
                     )
                 )
 
-            # Class 4: Nullability (changed from True to False)
-            if b_col.is_nullable is True and l_col.is_nullable is False:
+            # Class 4: Nullability loosened (NOT NULL -> NULLABLE).
+            # This is the breaking direction: the column can now carry NULLs
+            # into models whose contracts / not_null tests assume it cannot.
+            # Tightening (NULLABLE -> NOT NULL) is safe downstream and is not flagged.
+            if b_col.is_nullable is False and l_col.is_nullable is True:
                 events.append(
                     DriftEvent(
                         table_name=table_name,
                         failure_class="nullability",
-                        payload={"column_name": col_name},
+                        payload={
+                            "column_name": col_name,
+                            "baseline_nullable": False,
+                            "live_nullable": True,
+                        },
                         confidence=1.0,
                     )
                 )

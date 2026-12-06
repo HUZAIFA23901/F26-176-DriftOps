@@ -94,6 +94,29 @@ def test_remediation_e2e_tier_2_assist():
     assert remediation["dry_run"] is True
 
 
+def test_remediation_e2e_nullability_without_default_opens_assist_issue():
+    """Verify nullability drift with no engineer default creates no branch and opens an assist Issue."""
+    broken_sql = "SELECT id AS customer_id, email FROM raw.raw_customers"
+
+    result = run_drift_repair_pipeline(
+        broken_sql=broken_sql,
+        model_name="stg_customers",
+        n_downstream=1,
+        failure_class="nullability",
+        payload={"column_name": "email"},
+        enable_remediation=True,
+        remediate_dry_run=True,
+    )
+
+    assert result["tier"] == "TIER_2_ASSIST"
+    assert result["patched_sql"] == broken_sql
+    assert result["git_patch"] is None
+    assert result["tests_total"] == 0
+    remediation = result["remediation"]
+    assert remediation["action_type"] == "ISSUE_ASSIST_REQUESTED"
+    assert "issues" in remediation["html_url"]
+
+
 def test_remediation_e2e_tier_3_fallback_escalation():
     """Verify Class 6 semantic shift skips Git branching (None) and emits ISSUE_ESCALATED."""
     broken_sql = "SELECT id AS customer_id, email FROM raw.raw_customers WHERE status = 'ACTIVE'"

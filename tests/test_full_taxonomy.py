@@ -71,16 +71,19 @@ def test_synthesize_class1_alternate_naming():
 # 2. Class 2: Type Shifts (Widening vs Narrowing)
 # ==============================================================================
 
-def test_synthesize_class2_widening_cast():
-    """Verify Class 2 widening cast routes to Tier 1 (requires_tier2 == False)."""
+def test_synthesize_class2_lossless_restore_cast():
+    """Verify Class 2 casts live type back to baseline; lossless restore stays Tier 1 eligible.
+
+    Upstream changed BIGINT (baseline) -> INT (live). Restoring BIGINT is a lossless widening cast.
+    """
     sql = "SELECT id, customer_phone FROM raw.raw_customers"
     patched_sql, requires_tier2 = synthesize_repair_patch(
         broken_sql=sql,
         failure_class="class2_type_shift",
         payload={
             "column_name": "customer_phone",
-            "source_type": "INT",
-            "target_type": "BIGINT",
+            "baseline_type": "BIGINT",
+            "live_type": "INT",
         },
     )
 
@@ -92,16 +95,20 @@ def test_synthesize_class2_widening_cast():
     assert ast is not None
 
 
-def test_synthesize_class2_narrowing_cast():
-    """Verify Class 2 narrowing cast propagates requires_tier2 == True."""
+def test_synthesize_class2_narrowing_restore_cast():
+    """Verify restoring a contract via a narrowing cast requires Tier 2.
+
+    Legacy keys: source_type = baseline, target_type = live.
+    Upstream widened INT -> BIGINT; casting back to INT can overflow.
+    """
     sql = "SELECT id, customer_phone FROM raw.raw_customers"
     patched_sql, requires_tier2 = synthesize_repair_patch(
         broken_sql=sql,
         failure_class="type_shift",
         payload={
             "column_name": "customer_phone",
-            "source_type": "VARCHAR",
-            "target_type": "INTEGER",
+            "source_type": "INTEGER",
+            "target_type": "BIGINT",
         },
     )
 
@@ -178,8 +185,21 @@ def test_synthesize_class3_combined_drop_and_add():
 # 4. Class 4: Nullability Shifts
 # ==============================================================================
 
+def test_synthesize_class4_no_default_returns_sql_unchanged():
+    """Verify Class 4 never invents a default: SQL unchanged, requires_tier2 == True."""
+    sql = "SELECT id, customer_phone FROM raw.raw_customers"
+    patched_sql, requires_tier2 = synthesize_repair_patch(
+        broken_sql=sql,
+        failure_class="class4_nullability",
+        payload={"column_name": "customer_phone"},
+    )
+    assert requires_tier2 is True
+    assert patched_sql == sql
+    assert "COALESCE" not in patched_sql
+
+
 def test_synthesize_class4_nullability_default():
-    """Verify Class 4 wraps projection in COALESCE and enforces requires_tier2 == True."""
+    """Verify Class 4 applies COALESCE only with an engineer-supplied default (still Tier 2)."""
     sql = "SELECT id, customer_phone FROM raw.raw_customers"
     patched_sql, requires_tier2 = synthesize_repair_patch(
         broken_sql=sql,
@@ -330,7 +350,7 @@ def test_synthesize_multi_class_compound_pipeline():
     sql_step3, tier2_step3 = synthesize_repair_patch(
         broken_sql=sql_step2,
         failure_class="type_shift",
-        payload={"column_name": "amount", "source_type": "INT", "target_type": "BIGINT"},
+        payload={"column_name": "amount", "baseline_type": "BIGINT", "live_type": "INT"},
     )
     assert tier2_step3 is False
 

@@ -36,12 +36,7 @@ pydantic>=2.6.0
 pydantic-settings>=2.1.0
 python-dotenv>=1.0.0
 
-
-# 1. Poora test suite run karein
-pytest -v
-
-# 2. CLI se saari 7 classes aur dual-mode demos check karein
-python main.py --demo-all --mock-sandbox
-
-# 3. Interactive Streamlit Dashboard launch karein
-python main.py --dashboard
+# Quick start (run these in a shell, not via pip):
+#   pytest -v
+#   python main.py --demo-all --mock-sandbox
+#   python main.py --dashboard

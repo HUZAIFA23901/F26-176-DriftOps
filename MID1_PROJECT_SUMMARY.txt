@@ -335,7 +335,9 @@ DriftOps replaces heuristic guessing with deterministic, mathematical decision m
 
 4.2 Empirical Test Failure Ratio (F_tests):
     F_tests = (Failed dbt Assertions in Shadow DB) / (Total Executed dbt Assertions)
-    Clamped strictly in [0.0, 1.0]. If total tests == 0, F_tests = 0.0.
+    Clamped strictly in [0.0, 1.0]. Fails closed: if total tests == 0, dbt exits non-zero
+    without a recorded failure, or results are missing, F_tests = 1.0. Skipped tests count
+    as failures; warn-severity tests do not.
 
 4.3 DAG Blast-Radius Impact (D_impact):
     D_impact = min(1.0, max(0.0, N_downstream / 5.0))

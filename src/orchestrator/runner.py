@@ -53,7 +53,8 @@ def _attach_remediation(
     tier_str = result.get("tier", ExecutionTier.TIER_3_FALLBACK.value)
     git_patch_obj = None
 
-    if tier_str in (ExecutionTier.TIER_1_AUTO_FIX.value, ExecutionTier.TIER_2_ASSIST.value):
+    has_change = (patched_sql or "").strip() != (broken_sql or "").strip()
+    if has_change and tier_str in (ExecutionTier.TIER_1_AUTO_FIX.value, ExecutionTier.TIER_2_ASSIST.value):
         git_patch_obj = apply_sql_patch_to_branch(
             model_name=model_name,
             old_sql=broken_sql,
@@ -217,6 +218,10 @@ def run_drift_repair_pipeline(
     )
     src_t = effective_payload.get("source_type", source_type)
     tgt_t = effective_payload.get("target_type", target_type)
+    # Class 2 semantics: baseline = type downstream models expect,
+    # live = type the upstream column has now (legacy: source=baseline, target=live).
+    baseline_t = effective_payload.get("baseline_type") or src_t
+    live_t = effective_payload.get("live_type") or tgt_t
 
     # --------------------------------------------------------------------------
     # Step 2: AST Candidate Patch Synthesis
@@ -230,6 +235,67 @@ def run_drift_repair_pipeline(
             failure_class=failure_class,
             payload=effective_payload,
             dialect=dialect,
+        )
+
+    # --------------------------------------------------------------------------
+    # Step 2b: Class 4 without an engineer-chosen default -> human review, no patch
+    # --------------------------------------------------------------------------
+    nullability_classes = (
+        "nullability",
+        "nullability_shift",
+        "nullability_change",
+        "class4_nullability",
+        "class_4",
+        "class4",
+    )
+    if (
+        norm_class in nullability_classes
+        and candidate_patch_override is None
+        and patched_sql == broken_sql
+    ):
+        col_label = effective_payload.get("column_name") or old_col_val or "<column>"
+        no_patch_result: Dict[str, Any] = {
+            "broken_sql": broken_sql,
+            "patched_sql": broken_sql,
+            "model_name": model_name,
+            "failure_class": failure_class,
+            "payload": effective_payload,
+            "old_column": old_col_val,
+            "new_column": new_col_val,
+            "c_ast": 0.0,
+            "s_name": 0.0,
+            "t_compat": 0.0,
+            "i_catalog": 0.0,
+            "ast_rule_valid": False,
+            "f_tests": 1.0,
+            "tests_total": 0,
+            "tests_passed": 0,
+            "tests_failed": 0,
+            "d_impact": calculate_d_impact(n_downstream),
+            "risk_score": 1.0,
+            "tier": ExecutionTier.TIER_2_ASSIST.value,
+            "hard_gates_passed": False,
+            "class_override": True,
+            "reasons": [
+                f"Column '{col_label}' became NULLABLE upstream. DriftOps does not synthesize a default "
+                "value: a generated COALESCE would make not_null tests pass by construction. "
+                "Mandatory Tier 2 Assist override: an engineer must choose how NULLs are handled "
+                "(explicit default, filter, or relaxing the contract)."
+            ],
+            "logs": ["Sandbox skipped: no candidate patch to verify."],
+            "sandbox_port": 0,
+            "patch_synthesized": False,
+        }
+        return _attach_remediation(
+            result=no_patch_result,
+            model_name=model_name,
+            broken_sql=broken_sql,
+            patched_sql=broken_sql,
+            failure_class=failure_class,
+            enable_remediation=enable_remediation,
+            remediate_dry_run=remediate_dry_run,
+            models_dir=models_dir,
+            repo_dir=repo_dir,
         )
 
     # --------------------------------------------------------------------------
@@ -248,10 +314,11 @@ def run_drift_repair_pipeline(
         )
     elif norm_class in ("type_shift", "class2_type_shift", "type_narrowing", "type_widening"):
         s_name = 1.0
-        t_compat = calculate_type_compatibility(src_t, tgt_t)
+        # Compatibility of the cast actually applied: live -> baseline
+        t_compat = calculate_type_compatibility(live_t, baseline_t)
         i_catalog = calculate_catalog_invariant(attnum_match)
         c_ast = round(0.4 * s_name + 0.4 * t_compat + 0.2 * i_catalog, 4)
-    elif norm_class in ("nullability", "nullability_shift", "class4_nullability"):
+    elif norm_class in nullability_classes:
         s_name = 1.0
         t_compat = 1.0
         i_catalog = 1.0

@@ -10,6 +10,7 @@ Module: src/compiler/synthesizer.py
 from typing import Any, Dict, Optional, Tuple
 
 from src.compiler.ast_parser import (
+    is_narrowing_type_cast,
     repair_column_drop_or_add,
     repair_column_rename,
     repair_model_identifier_rename,
@@ -28,9 +29,11 @@ def synthesize_repair_patch(
 
     Routes failure taxonomy classes to specialized repair engines:
     - Class 1: Column Rename (`repair_column_rename`) -> Tier 1 safe (requires_tier2=False).
-    - Class 2: Type Shifts (`repair_type_shift`) -> Tier 1 if widening, Tier 2 if narrowing.
+    - Class 2: Type Shifts (`repair_type_shift`) -> casts the live type back to the baseline type;
+      Tier 1 if that cast is lossless, Tier 2 if it is narrowing.
     - Class 3: Column Additions/Drops (`repair_column_drop_or_add`) -> Tier 2 if dropped columns present.
-    - Class 4: Nullability Shifts (`repair_nullability_shift`) -> Tier 2 override (requires_tier2=True).
+    - Class 4: Nullability Shifts -> no automated default. SQL is returned unchanged unless an
+      engineer supplies payload['default_value']; always Tier 2 (requires_tier2=True).
     - Class 5: Model Identifier Drift (`repair_model_identifier_rename`) -> Tier 1 safe (requires_tier2=False).
     - Classes 6, 7 & Unknown: Semantic / Assertion violations fall back safely (broken_sql, True).
 
@@ -88,25 +91,32 @@ def synthesize_repair_patch(
             or payload.get("col")
             or ""
         )
-        src_type = (
-            payload.get("source_type")
+        # The repair restores the downstream contract: cast the column's new
+        # (live) upstream type back to the type models were built against
+        # (baseline). Legacy keys: source_type = baseline, target_type = live.
+        baseline_type = (
+            payload.get("baseline_type")
+            or payload.get("source_type")
             or payload.get("old_type")
             or payload.get("from_type")
             or "VARCHAR"
         )
-        tgt_type = (
-            payload.get("target_type")
+        live_type = (
+            payload.get("live_type")
+            or payload.get("target_type")
             or payload.get("new_type")
             or payload.get("to_type")
             or "VARCHAR"
         )
-        patched_sql, is_narrowing = repair_type_shift(
+        patched_sql, _ = repair_type_shift(
             sql=broken_sql,
             column_name=col,
-            source_type=src_type,
-            target_type=tgt_type,
+            source_type=live_type,
+            target_type=baseline_type,
             dialect=target_dialect,
         )
+        # Narrowing is judged on the cast actually applied: live -> baseline.
+        is_narrowing = is_narrowing_type_cast(live_type, baseline_type)
         return patched_sql, is_narrowing
 
     # --------------------------------------------------------------------------
@@ -149,11 +159,18 @@ def synthesize_repair_patch(
             or payload.get("col")
             or ""
         )
-        default_val = payload.get("default_value", "''")
+        default_val = payload.get("default_value")
+        if default_val is None or str(default_val).strip() == "":
+            # No engineer-supplied default: do not invent one. A synthesized
+            # COALESCE would make not_null tests pass by construction and can
+            # be a type error on non-text columns. Return the SQL unchanged and
+            # require human review (Tier 2 Assist without an automated patch).
+            return broken_sql, True
+        # An explicit default was chosen by a human: apply it, still Tier 2.
         patched_sql, req_tier2 = repair_nullability_shift(
             sql=broken_sql,
             column_name=col,
-            default_value=default_val,
+            default_value=str(default_val),
             dialect=target_dialect,
         )
         return patched_sql, req_tier2

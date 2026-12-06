@@ -23,14 +23,31 @@ import pytest
 from fastapi.testclient import TestClient
 
 from src.detector.preflight import ColumnSchema, TableSchema
-from src.detector.webhook_server import app
+from src.detector.webhook_server import (
+    WEBHOOK_SECRET_HEADER,
+    app,
+    get_pipeline_dispatcher,
+    make_pipeline_dispatcher,
+)
 from src.orchestrator.runner import run_drift_repair_pipeline, run_preflight_pipeline
+from tests.conftest import TEST_WEBHOOK_SECRET
+
+AUTH = {WEBHOOK_SECRET_HEADER: TEST_WEBHOOK_SECRET}
+PASSING_SANDBOX = {"f_tests": 0.0, "total": 4, "passed": 4, "failed": 0}
 
 
 @pytest.fixture
 def api_client():
     """Create fresh FastAPI test client for webhook testing."""
     return TestClient(app)
+
+
+@pytest.fixture
+def mocked_sandbox_dispatcher():
+    """Inject a passing sandbox result server-side (never via the request body)."""
+    app.dependency_overrides[get_pipeline_dispatcher] = lambda: make_pipeline_dispatcher(PASSING_SANDBOX)
+    yield
+    app.dependency_overrides.clear()
 
 
 # ==============================================================================
@@ -85,13 +102,13 @@ def test_proactive_e2e_column_rename_tier_1_auto_fix():
 
 
 def test_proactive_e2e_nullability_shift_tier_2_assist():
-    """Verify pre-flight nullability shift enforces COALESCE and routes to TIER_2_ASSIST."""
+    """Verify NOT NULL -> NULLABLE drift routes to TIER_2_ASSIST with no synthesized default."""
     baseline = {
         "raw.raw_customers": TableSchema(
             table_name="raw.raw_customers",
             columns={
                 "id": ColumnSchema("id", "integer"),
-                "email": ColumnSchema("email", "varchar", is_nullable=True),
+                "email": ColumnSchema("email", "varchar", is_nullable=False),
             },
         )
     }
@@ -101,7 +118,7 @@ def test_proactive_e2e_nullability_shift_tier_2_assist():
             table_name="raw.raw_customers",
             columns={
                 "id": ColumnSchema("id", "integer"),
-                "email": ColumnSchema("email", "varchar", is_nullable=False),
+                "email": ColumnSchema("email", "varchar", is_nullable=True),
             },
         )
     }
@@ -123,8 +140,8 @@ def test_proactive_e2e_nullability_shift_tier_2_assist():
     report = reports[0]
     assert report["failure_class"] == "nullability"
     assert report["tier"] == "TIER_2_ASSIST"
-    assert report["hard_gates_passed"] is True
-    assert "COALESCE(email, '') AS email" in report["patched_sql"]
+    assert "COALESCE" not in report["patched_sql"]
+    assert report["patched_sql"] == model_sql_map["stg_customers"]
     assert any("override" in r.lower() for r in report["reasons"])
 
 
@@ -172,8 +189,8 @@ def test_proactive_e2e_column_drop_tier_2_assist():
     assert "NULL AS fax_number" in report["patched_sql"]
 
 
-def test_proactive_e2e_type_shift_widening_tier_1():
-    """Verify pre-flight type widening cast routes to TIER_1_AUTO_FIX."""
+def test_proactive_e2e_type_shift_upstream_widening_restore_is_tier_2():
+    """Verify upstream INT -> BIGINT is repaired by casting back to INT, which is narrowing (Tier 2)."""
     baseline = {
         "raw.raw_orders": TableSchema(
             table_name="raw.raw_orders",
@@ -210,12 +227,12 @@ def test_proactive_e2e_type_shift_widening_tier_1():
     assert len(reports) == 1
     report = reports[0]
     assert report["failure_class"] == "type_shift"
-    assert report["tier"] == "TIER_1_AUTO_FIX"
-    assert "CAST(amount AS BIGINT) AS amount" in report["patched_sql"]
+    assert report["tier"] == "TIER_2_ASSIST"
+    assert "CAST(amount AS INT) AS amount" in report["patched_sql"]
 
 
-def test_proactive_e2e_type_shift_narrowing_tier_2():
-    """Verify pre-flight type narrowing cast requires human review (TIER_2_ASSIST)."""
+def test_proactive_e2e_type_shift_varchar_to_integer_restore_is_tier_2():
+    """Verify upstream VARCHAR -> INTEGER is repaired by casting back to VARCHAR (Tier 2 review)."""
     baseline = {
         "raw.raw_orders": TableSchema(
             table_name="raw.raw_orders",
@@ -253,7 +270,39 @@ def test_proactive_e2e_type_shift_narrowing_tier_2():
     report = reports[0]
     assert report["failure_class"] == "type_shift"
     assert report["tier"] == "TIER_2_ASSIST"
-    assert "CAST(amount AS INT) AS amount" in report["patched_sql"]
+    assert "CAST(amount AS VARCHAR) AS amount" in report["patched_sql"]
+
+
+def test_proactive_e2e_type_shift_lossless_restore_tier_1():
+    """Verify upstream BIGINT -> INTEGER is restored with a lossless cast back to BIGINT (Tier 1)."""
+    baseline = {
+        "raw.raw_orders": TableSchema(
+            table_name="raw.raw_orders",
+            columns={
+                "order_id": ColumnSchema("order_id", "integer"),
+                "amount": ColumnSchema("amount", "bigint"),
+            },
+        )
+    }
+    live = {
+        "raw.raw_orders": TableSchema(
+            table_name="raw.raw_orders",
+            columns={
+                "order_id": ColumnSchema("order_id", "integer"),
+                "amount": ColumnSchema("amount", "integer"),
+            },
+        )
+    }
+    reports = run_preflight_pipeline(
+        baseline_manifest=baseline,
+        live_schema=live,
+        model_sql_map={"stg_orders": "SELECT order_id, amount FROM raw.raw_orders"},
+        mock_sandbox_result=PASSING_SANDBOX,
+    )
+    assert len(reports) == 1
+    report = reports[0]
+    assert report["tier"] == "TIER_1_AUTO_FIX"
+    assert "CAST(amount AS BIGINT) AS amount" in report["patched_sql"]
 
 
 def test_proactive_e2e_model_rename_tier_1():
@@ -314,7 +363,7 @@ def test_proactive_e2e_compound_multi_model():
             table_name="raw.raw_orders",
             columns={
                 "order_id": ColumnSchema("order_id", "integer"),
-                "note": ColumnSchema("note", "varchar", is_nullable=True),
+                "note": ColumnSchema("note", "varchar", is_nullable=False),
             },
         ),
     }
@@ -331,7 +380,7 @@ def test_proactive_e2e_compound_multi_model():
             table_name="raw.raw_orders",
             columns={
                 "order_id": ColumnSchema("order_id", "integer"),
-                "note": ColumnSchema("note", "varchar", is_nullable=False),
+                "note": ColumnSchema("note", "varchar", is_nullable=True),
             },
         ),
     }
@@ -377,7 +426,7 @@ def test_proactive_e2e_no_drift():
 # 2. Reactive Webhook Interceptor E2E Tests
 # ==============================================================================
 
-def test_reactive_e2e_column_rename_auto_fix(api_client):
+def test_reactive_e2e_column_rename_auto_fix(api_client, mocked_sandbox_dispatcher):
     """Verify webhook with Postgres hint dispatches full pipeline to TIER_1_AUTO_FIX."""
     body = {
         "pipeline_id": "dag_prod_customers_20261122",
@@ -389,12 +438,10 @@ def test_reactive_e2e_column_rename_auto_fix(api_client):
         ),
         "source_table": "raw.raw_customers",
         "downstream_count": 1,
-        "metadata": {
-            "mock_sandbox_result": {"f_tests": 0.0, "total": 4, "passed": 4, "failed": 0}
-        },
+        "metadata": {"orchestrator": "airflow"},
     }
 
-    response = api_client.post("/api/v1/webhook/failure", json=body)
+    response = api_client.post("/api/v1/webhook/failure", json=body, headers=AUTH)
     assert response.status_code == 200
 
     data = response.json()
@@ -410,7 +457,7 @@ def test_reactive_e2e_column_rename_auto_fix(api_client):
     assert "contact_number AS customer_phone" in summary["patched_sql"]
 
 
-def test_reactive_e2e_column_drop_assist(api_client):
+def test_reactive_e2e_column_drop_assist(api_client, mocked_sandbox_dispatcher):
     """Verify webhook with generic missing column dispatches to TIER_2_ASSIST."""
     body = {
         "pipeline_id": "dag_prod_customers_20261122",
@@ -419,12 +466,10 @@ def test_reactive_e2e_column_drop_assist(api_client):
         "error_message": 'column "customer_phone" does not exist',
         "source_table": "raw.raw_customers",
         "downstream_count": 2,
-        "metadata": {
-            "mock_sandbox_result": {"f_tests": 0.0, "total": 4, "passed": 4, "failed": 0}
-        },
+        "metadata": {"orchestrator": "airflow"},
     }
 
-    response = api_client.post("/api/v1/webhook/failure", json=body)
+    response = api_client.post("/api/v1/webhook/failure", json=body, headers=AUTH)
     assert response.status_code == 200
 
     data = response.json()
@@ -447,7 +492,7 @@ def test_reactive_e2e_grain_violation_fallback(api_client):
         "metadata": {},
     }
 
-    response = api_client.post("/api/v1/webhook/failure", json=body)
+    response = api_client.post("/api/v1/webhook/failure", json=body, headers=AUTH)
     assert response.status_code == 200
 
     data = response.json()
@@ -469,7 +514,7 @@ def test_reactive_e2e_unknown_drift_fallback(api_client):
         "metadata": {},
     }
 
-    response = api_client.post("/api/v1/webhook/failure", json=body)
+    response = api_client.post("/api/v1/webhook/failure", json=body, headers=AUTH)
     assert response.status_code == 200
 
     data = response.json()

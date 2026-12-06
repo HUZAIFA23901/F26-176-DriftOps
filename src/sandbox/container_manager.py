@@ -24,7 +24,7 @@ from src.config import get_settings
 def get_free_port() -> int:
     """Find an available ephemeral port on the host."""
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("", 0))
+        sock.bind(("127.0.0.1", 0))
         sock.listen(1)
         return int(sock.getsockname()[1])
 
@@ -84,8 +84,11 @@ class SandboxContainer:
                 self.image_name,
                 name=self.container_name,
                 detach=True,
-                ports={"5432/tcp": self.host_port},
+                # Publish on loopback only: the shadow DB uses throwaway
+                # credentials and must not be reachable from the network.
+                ports={"5432/tcp": ("127.0.0.1", self.host_port)},
                 environment=environment,
+                labels={"driftops.sandbox": "true"},
                 remove=False,
             )
         except Exception as exc:
@@ -98,7 +101,7 @@ class SandboxContainer:
         while time.time() - start_time < timeout_seconds:
             try:
                 conn = psycopg2.connect(
-                    host="localhost",
+                    host="127.0.0.1",
                     port=self.host_port,
                     user=self.user,
                     password=self.password,
@@ -119,7 +122,7 @@ class SandboxContainer:
             )
 
         self.connection_params = {
-            "host": "localhost",
+            "host": "127.0.0.1",
             "port": self.host_port,
             "user": self.user,
             "password": self.password,

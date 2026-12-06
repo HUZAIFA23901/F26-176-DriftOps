@@ -64,14 +64,14 @@ SCENARIOS: Dict[str, Dict[str, Any]] = {
         },
         "description": "Upstream column 'customer_phone' renamed to 'contact_number'. Rewritten via AST aliasing.",
     },
-    "Class 2: Type Shift — Widening (INT -> BIGINT)": {
+    "Class 2A: Type Shift — Upstream BIGINT -> INTEGER (lossless restore)": {
         "class_id": "Class 2A",
         "failure_class": "type_shift",
         "model_name": "stg_orders",
         "old_column": None,
         "new_column": None,
-        "source_type": "INT",
-        "target_type": "BIGINT",
+        "source_type": "BIGINT",
+        "target_type": "INTEGER",
         "broken_sql": (
             "SELECT\n"
             "    order_id,\n"
@@ -81,8 +81,8 @@ SCENARIOS: Dict[str, Dict[str, Any]] = {
         ),
         "payload": {
             "column_name": "amount_cents",
-            "source_type": "INT",
-            "target_type": "BIGINT",
+            "baseline_type": "BIGINT",
+            "live_type": "INTEGER",
         },
         "mock_sandbox_result": {
             "f_tests": 0.0,
@@ -90,11 +90,11 @@ SCENARIOS: Dict[str, Dict[str, Any]] = {
             "passed": 4,
             "failed": 0,
             "port": 5433,
-            "logs": ["PASS: Lossless widening cast validated across 4 dbt tests."],
+            "logs": ["PASS: Lossless INTEGER -> BIGINT cast restores the BIGINT contract across 4 dbt tests."],
         },
-        "description": "Upstream integer column widened from INT to BIGINT. Safe lossless CAST applied.",
+        "description": "Upstream amount_cents changed from BIGINT to INTEGER. Casting back to the BIGINT contract is lossless, so Tier 1 is allowed.",
     },
-    "Class 2B: Type Shift — Narrowing (VARCHAR -> INTEGER)": {
+    "Class 2B: Type Shift — Upstream VARCHAR -> INTEGER (restore needs review)": {
         "class_id": "Class 2B",
         "failure_class": "type_shift",
         "model_name": "stg_customers",
@@ -111,8 +111,8 @@ SCENARIOS: Dict[str, Dict[str, Any]] = {
         ),
         "payload": {
             "column_name": "loyalty_tier",
-            "source_type": "VARCHAR",
-            "target_type": "INTEGER",
+            "baseline_type": "VARCHAR",
+            "live_type": "INTEGER",
         },
         "mock_sandbox_result": {
             "f_tests": 0.0,
@@ -120,9 +120,9 @@ SCENARIOS: Dict[str, Dict[str, Any]] = {
             "passed": 4,
             "failed": 0,
             "port": 5433,
-            "logs": ["PASS: Explicit narrowing cast executed; flagged for human review (Tier 2)."],
+            "logs": ["PASS: CAST(loyalty_tier AS VARCHAR) restores the VARCHAR contract; flagged for human review (Tier 2)."],
         },
-        "description": "Potential data truncation (VARCHAR -> INTEGER). Mandatory Tier 2 Assist PR review triggered.",
+        "description": "Upstream loyalty_tier changed from VARCHAR to INTEGER. The patch casts it back to VARCHAR; this cast is not on the lossless list, so Tier 2 Assist review is required.",
     },
     "Class 3: Dropped Column (legacy_fax_number)": {
         "class_id": "Class 3",
@@ -153,7 +153,7 @@ SCENARIOS: Dict[str, Dict[str, Any]] = {
         },
         "description": "Column 'legacy_fax_number' dropped upstream. Replaced with safe NULL placeholder for Tier 2 review.",
     },
-    "Class 4: Nullability Shift (email became NOT NULL)": {
+    "Class 4: Nullability Loosened (email: NOT NULL -> NULLABLE)": {
         "class_id": "Class 4",
         "failure_class": "nullability",
         "model_name": "stg_customers",
@@ -170,7 +170,6 @@ SCENARIOS: Dict[str, Dict[str, Any]] = {
         ),
         "payload": {
             "column_name": "email",
-            "default_value": "''",
         },
         "mock_sandbox_result": {
             "f_tests": 0.0,
@@ -178,9 +177,9 @@ SCENARIOS: Dict[str, Dict[str, Any]] = {
             "passed": 4,
             "failed": 0,
             "port": 5433,
-            "logs": ["PASS: COALESCE(email, '') satisfies downstream NOT NULL dbt schema test."],
+            "logs": ["Sandbox skipped: no automated patch is synthesized for nullability drift."],
         },
-        "description": "Nullability constraint tightened on 'email'. Wrapped with COALESCE default value under Tier 2 review.",
+        "description": "Upstream 'email' can now be NULL. DriftOps does not invent a default (that would make not_null tests pass by construction); it opens a Tier 2 Assist issue for an engineer to decide.",
     },
     "Class 5: Model/Table Identifier Rename (raw.raw_customers -> raw.customers_v2)": {
         "class_id": "Class 5",
@@ -282,14 +281,14 @@ SCENARIOS: Dict[str, Dict[str, Any]] = {
 
 PREFLIGHT_PRESETS: Dict[str, Dict[str, Any]] = {
     "Multi-Drift: Column Rename + Nullability Shift (raw.raw_customers)": {
-        "description": "Simultaneous Class 1 column rename (customer_phone -> cust_phone) and Class 4 NOT NULL tightening on email.",
+        "description": "Simultaneous Class 1 column rename (customer_phone -> cust_phone) and Class 4 nullability loosening on email (NOT NULL -> NULLABLE).",
         "baseline": {
             "raw.raw_customers": TableSchema(
                 table_name="raw.raw_customers",
                 columns={
                     "id": ColumnSchema("id", "integer", is_nullable=False),
                     "customer_phone": ColumnSchema("customer_phone", "varchar", is_nullable=True),
-                    "email": ColumnSchema("email", "varchar", is_nullable=True),
+                    "email": ColumnSchema("email", "varchar", is_nullable=False),
                 },
             )
         },
@@ -299,7 +298,7 @@ PREFLIGHT_PRESETS: Dict[str, Dict[str, Any]] = {
                 columns={
                     "id": ColumnSchema("id", "integer", is_nullable=False),
                     "cust_phone": ColumnSchema("cust_phone", "varchar", is_nullable=True),
-                    "email": ColumnSchema("email", "varchar", is_nullable=False),
+                    "email": ColumnSchema("email", "varchar", is_nullable=True),
                 },
             )
         },
@@ -510,11 +509,9 @@ def execute_webhook_simulation(
     downstream_count: int = 1,
     use_mock_sandbox: bool = True,
 ) -> Dict[str, Any]:
-    """Post a simulated failure payload via FastAPI TestClient to /api/v1/webhook/failure."""
-    from fastapi.testclient import TestClient
-    from src.detector.webhook_server import app as webhook_app
+    """Post a simulated failure payload in-process to /api/v1/webhook/failure."""
+    from src.detector.webhook_server import local_simulation_client
 
-    client = TestClient(webhook_app)
     mock_sandbox = (
         {"f_tests": 0.0, "total": 4, "passed": 4, "failed": 0, "port": 5433}
         if use_mock_sandbox
@@ -528,10 +525,12 @@ def execute_webhook_simulation(
         "error_message": error_message,
         "source_table": "raw.raw_customers",
         "downstream_count": downstream_count,
-        "metadata": {"mock_sandbox_result": mock_sandbox} if mock_sandbox else {},
+        "metadata": {"orchestrator": "dashboard-simulation"},
     }
 
-    response = client.post("/api/v1/webhook/failure", json=request_body)
+    # In-process call; any sandbox mock is injected server-side, never via the request body.
+    with local_simulation_client(mock_sandbox_result=mock_sandbox) as (client, headers):
+        response = client.post("/api/v1/webhook/failure", json=request_body, headers=headers)
     response.raise_for_status()
     return response.json()
 

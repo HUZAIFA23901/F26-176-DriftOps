@@ -82,6 +82,13 @@ class Settings(BaseSettings):
         default="main",
         description="Base target branch for DriftOps Pull Requests",
     )
+    DRIFTOPS_WEBHOOK_SECRET: Optional[str] = Field(
+        default=None,
+        description=(
+            "Shared secret required in the X-DriftOps-Secret header of every webhook call. "
+            "If unset, the webhook endpoint refuses all requests (fail closed)."
+        ),
+    )
     LOG_LEVEL: str = Field(
         default="INFO",
         description="Application logging level (DEBUG, INFO, WARNING, ERROR, CRITICAL)",

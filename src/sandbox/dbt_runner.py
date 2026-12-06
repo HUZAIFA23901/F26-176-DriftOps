@@ -2,6 +2,7 @@
 
 Executes dbt test suites against ephemeral sandbox databases and computes
 the empirical test failure ratio F_tests = failed_tests / total_tests.
+Fails closed: no results, a crashed dbt run, or skipped tests never yield F_tests = 0.
 
 Project ID: F26-176-DriftOps
 Module: src/sandbox/dbt_runner.py
@@ -16,60 +17,85 @@ import sys
 from typing import Any, Dict, List, Optional
 
 
+# Statuses that count as a passing assertion. "warn" is dbt's non-blocking
+# severity, so it does not fail the gate, but it is reported separately.
+_PASS_STATUSES = {"pass", "success"}
+_WARN_STATUSES = {"warn"}
+# Everything else that dbt can report for a test (fail, error, skipped,
+# runtime error, ...) counts against the patch. A skipped test was not
+# verified, so it cannot be treated as passing.
+
+
 def parse_dbt_run_results(
     run_results_data: Optional[Dict[str, Any]] = None,
     log_lines: Optional[List[str]] = None,
+    returncode: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Extract test execution metrics and calculate F_tests.
+
+    Fail-closed rules (the gate must never pass on missing evidence):
+    - If no test results can be found (total == 0), F_tests = 1.0.
+    - If dbt exited non-zero but no failing test was recorded (crash,
+      compile error, profile error), F_tests = 1.0.
+    - Skipped / errored / unknown statuses count as failures.
 
     Args:
         run_results_data: Parsed dictionary from target/run_results.json.
         log_lines: Captured standard output and error lines from dbt run.
+        returncode: dbt process exit code, if known.
 
     Returns:
-        Dictionary with f_tests, total, passed, and failed counts.
+        Dictionary with f_tests, total, passed, failed, warned counts and
+        a verified flag (True only when real test results were parsed and
+        dbt did not crash).
     """
     total = 0
     passed = 0
     failed = 0
+    warned = 0
 
-    # 1. Attempt structured parsing from run_results.json
-    if run_results_data and "results" in run_results_data:
+    # 1. Structured parsing from run_results.json
+    if run_results_data and run_results_data.get("results"):
         results = run_results_data.get("results", [])
         total = len(results)
         for r in results:
             status = str(r.get("status", "")).lower()
-            if status in ("pass", "success"):
+            if status in _PASS_STATUSES:
                 passed += 1
-            elif status in ("fail", "error"):
+            elif status in _WARN_STATUSES:
+                warned += 1
+            else:
                 failed += 1
 
-    # 2. Fallback to parsing CLI log output if JSON was unavailable or empty
+    # 2. Fallback: parse the dbt summary line from CLI output
+    #    e.g. "Done. PASS=3 WARN=0 ERROR=1 SKIP=0 TOTAL=4"
     if total == 0 and log_lines:
-        for line in log_lines:
-            # Match: "Done. PASS=6 WARN=0 ERROR=0 ... TOTAL=6"
-            done_match = re.search(r"PASS=(\d+).*?ERROR=(\d+).*?TOTAL=(\d+)", line)
-            if done_match:
-                passed = int(done_match.group(1))
-                failed = int(done_match.group(2))
-                total = int(done_match.group(3))
+        for line in reversed(log_lines):
+            if "TOTAL=" not in line:
+                continue
+            counts = {k: int(v) for k, v in re.findall(r"\b([A-Z_]+)=(\d+)", line)}
+            if "TOTAL" in counts:
+                total = counts["TOTAL"]
+                passed = counts.get("PASS", 0)
+                warned = counts.get("WARN", 0)
+                failed = total - passed - warned
                 break
 
-            # Match individual test status lines: "1 of 6 PASS ..." or "1 of 6 FAIL ..."
-            if re.search(r"\bPASS\b", line) and re.search(r"\bof\b", line):
-                total += 1
-                passed += 1
-            elif (re.search(r"\bFAIL\b", line) or re.search(r"\bERROR\b", line)) and re.search(r"\bof\b", line):
-                total += 1
-                failed += 1
+    crashed = returncode is not None and returncode != 0 and failed == 0
+    verified = total > 0 and not crashed
 
-    f_tests = round(failed / total, 4) if total > 0 else 0.0
+    if not verified:
+        f_tests = 1.0
+    else:
+        f_tests = round(failed / total, 4)
 
     return {
         "f_tests": f_tests,
         "total": total,
         "passed": passed,
         "failed": failed,
+        "warned": warned,
+        "verified": verified,
     }
 
 
@@ -117,6 +143,14 @@ def run_dbt_tests(
     if select:
         cmd.extend(["--select", select])
 
+    # Remove artifacts from any previous run so a crashed run can never be
+    # scored with stale results.
+    run_results_path = proj_path / "target" / "run_results.json"
+    try:
+        run_results_path.unlink()
+    except FileNotFoundError:
+        pass
+
     proc = subprocess.run(
         cmd,
         env=env,
@@ -127,8 +161,7 @@ def run_dbt_tests(
 
     logs: List[str] = proc.stdout.splitlines() + proc.stderr.splitlines()
 
-    # Parse target/run_results.json
-    run_results_path = proj_path / "target" / "run_results.json"
+    # Parse target/run_results.json (written by this run only)
     run_results_json: Optional[Dict[str, Any]] = None
 
     if run_results_path.exists():
@@ -138,12 +171,19 @@ def run_dbt_tests(
         except Exception:
             run_results_json = None
 
-    metrics = parse_dbt_run_results(run_results_data=run_results_json, log_lines=logs)
+    metrics = parse_dbt_run_results(
+        run_results_data=run_results_json,
+        log_lines=logs,
+        returncode=proc.returncode,
+    )
 
     return {
         "f_tests": metrics["f_tests"],
         "total": metrics["total"],
         "passed": metrics["passed"],
         "failed": metrics["failed"],
+        "warned": metrics["warned"],
+        "verified": metrics["verified"],
+        "returncode": proc.returncode,
         "logs": logs,
     }

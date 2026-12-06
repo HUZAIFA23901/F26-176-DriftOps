@@ -26,12 +26,12 @@ flowchart LR
 
 1. **Stage 1 — Dual-Mode Drift Detection (`src/detector/`)**:
    - **Proactive Pre-flight (`preflight.py`)**: Compares live PostgreSQL `information_schema` metadata against stored baseline manifests before dbt runs.
-   - **Reactive Webhook (`webhook_server.py`)**: FastAPI `/api/v1/webhook/failure` endpoint ingesting dbt/PostgreSQL runtime errors and mapping them into the 7-Class Taxonomy.
+   - **Reactive Webhook (`webhook_server.py`)**: FastAPI `/api/v1/webhook/failure` endpoint ingesting dbt/PostgreSQL runtime errors and mapping them into the 7-Class Taxonomy. Every request must carry the shared secret in the `X-DriftOps-Secret` header (`DRIFTOPS_WEBHOOK_SECRET`); with no secret configured the endpoint refuses all requests. Sandbox results can never be supplied by the caller.
 2. **Stage 2 — AST SQL Repair & Confidence Scoring (`src/compiler/`)**:
    - Uses `sqlglot` (`ast_parser.py` + `synthesizer.py`) to rewrite SQL projections cleanly while enforcing structural safety rules (`rules.py`).
    - Computes structural confidence: $C_{\text{AST}} = 0.4 \cdot S_{\text{name}} + 0.4 \cdot T_{\text{compat}} + 0.2 \cdot I_{\text{catalog}}$.
 3. **Stage 3 — Ephemeral Docker Sandbox (`src/sandbox/`)**:
-   - Provisions temporary isolated `postgres:15-alpine` containers via the Docker SDK (`container_manager.py`), seeds schemas, builds candidate views, and runs `dbt test` (`dbt_runner.py`) to compute test failure ratio $F_{\text{tests}}$.
+   - Provisions temporary isolated `postgres:15-alpine` containers via the Docker SDK (`container_manager.py`), seeds schemas, builds candidate views, and runs `dbt test` (`dbt_runner.py`) to compute test failure ratio $F_{\text{tests}}$. The shadow database is published on `127.0.0.1` only. $F_{\text{tests}}$ fails closed: zero executed tests, a crashed or non-zero dbt run, or skipped tests never count as a pass.
 4. **Stage 4 — Safety Gates, Risk Engine & GitOps Remediation (`src/gate/`, `src/remediation/`)**:
    - Validates 3 Hard Gates ($F_{\text{tests}} == 0.0$, $C_{\text{AST}} \ge 0.80$, `ast_rule_valid == True`) and calculates Composite Risk $R = 0.5 \cdot D_{\text{impact}} + 0.5 \cdot (1 - C_{\text{AST}})$.
    - Dispatches isolated Git branches/commits (`git_ops.py`) and GitHub PRs or escalation issues (`github_client.py`).
@@ -43,10 +43,10 @@ flowchart LR
 | Class | Failure Type | Real-World Drift Example | AST Repair Strategy | Routed Execution Tier |
 | :--- | :--- | :--- | :--- | :--- |
 | **Class 1** | Column Rename | `customer_phone` $\rightarrow$ `contact_number` | Aliases replacement column (`contact_number AS customer_phone`) | **Tier 1 (Auto-Fix)** / **Tier 2** (if high blast radius) |
-| **Class 2A** | Type Widening | `INT` $\rightarrow$ `BIGINT` | Lossless explicit `CAST(col AS BIGINT)` | **Tier 1 (Auto-Fix)** |
-| **Class 2B** | Type Narrowing | `VARCHAR` $\rightarrow$ `INTEGER` | Narrowing `CAST` + mandatory human review override | **Tier 2 (Assist)** |
+| **Class 2A** | Type Shift, lossless restore | upstream `BIGINT` $\rightarrow$ `INTEGER` | Casts back to the baseline contract type: `CAST(col AS BIGINT)` (lossless) | **Tier 1 (Auto-Fix)** |
+| **Class 2B** | Type Shift, lossy restore | upstream `INT` $\rightarrow$ `BIGINT`, or `VARCHAR` $\rightarrow$ `INTEGER` | Casts back to the baseline type (`CAST(col AS INT)` / `AS VARCHAR`); the cast is narrowing or not provably lossless, so human review is mandatory | **Tier 2 (Assist)** |
 | **Class 3** | Column Drop / Add | `legacy_fax_number` dropped upstream | Safe `NULL AS legacy_fax_number` contract placeholder | **Tier 2 (Assist)** |
-| **Class 4** | Nullability Shift | `email` tightened to `NOT NULL` | Safe fallback wrapper (`COALESCE(email, '') AS email`) | **Tier 2 (Assist)** |
+| **Class 4** | Nullability Loosened | `email` changed from `NOT NULL` to `NULLABLE` upstream | No automated default (a generated `COALESCE` would make `not_null` tests pass by construction). An Assist Issue asks an engineer to choose; an engineer-supplied `default_value` is applied as `COALESCE` and still reviewed | **Tier 2 (Assist)** |
 | **Class 5** | Model / Table Rename | `raw_customers` $\rightarrow$ `customers_v2` | Rewrites `FROM`/`JOIN` relations & Jinja `ref()` macros | **Tier 1 (Auto-Fix)** |
 | **Class 6** | Semantic Shift | Altered `WHERE` clause or formula | Refuses AST mutation to prevent silent logic corruption | **Tier 3 (Fallback)** |
 | **Class 7** | Grain / Key Violation | Duplicate primary key rows ($F_{\text{tests}} > 0$) | Hard Gate 1 failure blocks build & escalates via Issue | **Tier 3 (Fallback)** |

@@ -133,6 +133,8 @@ def test_detect_type_shift():
     assert event.payload["column_name"] == "amount"
     assert event.payload["source_type"] == "integer"
     assert event.payload["target_type"] == "bigint"
+    assert event.payload["baseline_type"] == "integer"
+    assert event.payload["live_type"] == "bigint"
     assert event.confidence == 1.0
 
 
@@ -180,13 +182,13 @@ def test_detect_column_drop_add():
 # ==============================================================================
 
 def test_detect_nullability_shift():
-    """Verify Class 4 nullability is detected when a column becomes non-nullable."""
+    """Verify Class 4 is detected when a column is loosened from NOT NULL to NULLABLE."""
     baseline = {
         "users": TableSchema(
             table_name="users",
             columns={
                 "id": ColumnSchema(name="id", data_type="integer", is_nullable=False),
-                "email": ColumnSchema(name="email", data_type="varchar", is_nullable=True),
+                "email": ColumnSchema(name="email", data_type="varchar", is_nullable=False),
             },
         )
     }
@@ -196,7 +198,7 @@ def test_detect_nullability_shift():
             table_name="users",
             columns={
                 "id": ColumnSchema(name="id", data_type="integer", is_nullable=False),
-                "email": ColumnSchema(name="email", data_type="varchar", is_nullable=False),
+                "email": ColumnSchema(name="email", data_type="varchar", is_nullable=True),
             },
         )
     }
@@ -208,16 +210,18 @@ def test_detect_nullability_shift():
     assert event.table_name == "users"
     assert event.failure_class == "nullability"
     assert event.payload["column_name"] == "email"
+    assert event.payload["baseline_nullable"] is False
+    assert event.payload["live_nullable"] is True
     assert event.confidence == 1.0
 
 
-def test_nullability_shift_ignored_when_loosened():
-    """Verify changing is_nullable from False to True is not flagged as nullability restriction."""
+def test_nullability_shift_ignored_when_tightened():
+    """Verify NULLABLE -> NOT NULL is not flagged: it cannot break downstream models."""
     baseline = {
         "users": TableSchema(
             table_name="users",
             columns={
-                "phone": ColumnSchema(name="phone", data_type="varchar", is_nullable=False),
+                "phone": ColumnSchema(name="phone", data_type="varchar", is_nullable=True),
             },
         )
     }
@@ -226,7 +230,7 @@ def test_nullability_shift_ignored_when_loosened():
         "users": TableSchema(
             table_name="users",
             columns={
-                "phone": ColumnSchema(name="phone", data_type="varchar", is_nullable=True),
+                "phone": ColumnSchema(name="phone", data_type="varchar", is_nullable=False),
             },
         )
     }
@@ -289,7 +293,7 @@ def test_compound_multiple_drifts():
             table_name="accounts",
             columns={
                 "acc_id": ColumnSchema(name="acc_id", data_type="integer", is_nullable=False),
-                "balance": ColumnSchema(name="balance", data_type="integer", is_nullable=True),
+                "balance": ColumnSchema(name="balance", data_type="integer", is_nullable=False),
                 "status_code": ColumnSchema(name="status_code", data_type="varchar", is_nullable=True),
                 "notes": ColumnSchema(name="notes", data_type="text", is_nullable=True),
             },
@@ -303,7 +307,7 @@ def test_compound_multiple_drifts():
                 # Type shift integer -> bigint
                 "acc_id": ColumnSchema(name="acc_id", data_type="bigint", is_nullable=False),
                 # Nullability shift True -> False
-                "balance": ColumnSchema(name="balance", data_type="integer", is_nullable=False),
+                "balance": ColumnSchema(name="balance", data_type="integer", is_nullable=True),
                 # Column rename status_code -> status_cd (JW ~0.95)
                 "status_cd": ColumnSchema(name="status_cd", data_type="varchar", is_nullable=True),
                 # notes dropped, extra_tag added -> column_drop_add

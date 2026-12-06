@@ -52,10 +52,10 @@ def test_execute_dashboard_pipeline_across_all_scenarios():
     """Verify every Tab 1 scenario executes cleanly with expected tier & GitOps action."""
     expected_tiers = {
         "Class 1: Column Rename (customer_phone -> contact_number)": ("TIER_1_AUTO_FIX", "PR_AUTO_MERGED"),
-        "Class 2: Type Shift — Widening (INT -> BIGINT)": ("TIER_1_AUTO_FIX", "PR_AUTO_MERGED"),
-        "Class 2B: Type Shift — Narrowing (VARCHAR -> INTEGER)": ("TIER_2_ASSIST", "PR_ASSIST_OPENED"),
+        "Class 2A: Type Shift — Upstream BIGINT -> INTEGER (lossless restore)": ("TIER_1_AUTO_FIX", "PR_AUTO_MERGED"),
+        "Class 2B: Type Shift — Upstream VARCHAR -> INTEGER (restore needs review)": ("TIER_2_ASSIST", "PR_ASSIST_OPENED"),
         "Class 3: Dropped Column (legacy_fax_number)": ("TIER_2_ASSIST", "PR_ASSIST_OPENED"),
-        "Class 4: Nullability Shift (email became NOT NULL)": ("TIER_2_ASSIST", "PR_ASSIST_OPENED"),
+        "Class 4: Nullability Loosened (email: NOT NULL -> NULLABLE)": ("TIER_2_ASSIST", "ISSUE_ASSIST_REQUESTED"),
         "Class 5: Model/Table Identifier Rename (raw.raw_customers -> raw.customers_v2)": ("TIER_1_AUTO_FIX", "PR_AUTO_MERGED"),
         "Class 6: Semantic / Business Logic Shift (WHERE filter altered)": ("TIER_3_FALLBACK", "ISSUE_ESCALATED"),
         "Class 7: Grain & PK Uniqueness Violation (F_tests > 0)": ("TIER_3_FALLBACK", "ISSUE_ESCALATED"),

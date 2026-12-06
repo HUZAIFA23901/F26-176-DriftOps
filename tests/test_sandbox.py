@@ -60,13 +60,75 @@ def test_parse_dbt_run_results_with_failures():
     assert metrics["f_tests"] == 0.50
 
 
-def test_parse_dbt_run_results_empty():
-    """Verify F_tests defaults to 0.0 when test total is zero."""
+def test_parse_dbt_run_results_empty_fails_closed():
+    """Verify zero executed tests is treated as unverified (F_tests = 1.0), never as a pass."""
     metrics = parse_dbt_run_results(run_results_data={"results": []})
     assert metrics["total"] == 0
     assert metrics["passed"] == 0
     assert metrics["failed"] == 0
-    assert metrics["f_tests"] == 0.0
+    assert metrics["verified"] is False
+    assert metrics["f_tests"] == 1.0
+
+
+def test_parse_dbt_crash_without_results_fails_closed():
+    """Verify a dbt crash (non-zero exit, no results) yields F_tests = 1.0."""
+    logs = ["Encountered an error:", "Runtime Error", "  Could not find profile named 'driftops_profile'"]
+    metrics = parse_dbt_run_results(run_results_data=None, log_lines=logs, returncode=2)
+    assert metrics["verified"] is False
+    assert metrics["f_tests"] == 1.0
+
+
+def test_parse_dbt_nonzero_exit_with_passing_results_fails_closed():
+    """Verify all-pass results are not trusted when dbt itself exited non-zero."""
+    fake_json = {"results": [{"status": "pass"}, {"status": "pass"}]}
+    metrics = parse_dbt_run_results(run_results_data=fake_json, returncode=1)
+    assert metrics["verified"] is False
+    assert metrics["f_tests"] == 1.0
+
+
+def test_parse_dbt_skipped_counts_as_failure_and_warn_does_not():
+    """Verify skipped tests count against the patch, warn-severity tests do not."""
+    fake_json = {
+        "results": [
+            {"status": "pass"},
+            {"status": "warn"},
+            {"status": "skipped"},
+            {"status": "pass"},
+        ]
+    }
+    metrics = parse_dbt_run_results(run_results_data=fake_json, returncode=1)
+    assert metrics["total"] == 4
+    assert metrics["passed"] == 2
+    assert metrics["warned"] == 1
+    assert metrics["failed"] == 1
+    assert metrics["f_tests"] == 0.25
+
+
+def test_run_dbt_tests_removes_stale_run_results(tmp_path, monkeypatch):
+    """Verify a stale run_results.json from a previous run is never scored."""
+    import json
+    import subprocess as sp
+    from src.sandbox import dbt_runner
+
+    target = tmp_path / "target"
+    target.mkdir()
+    (target / "run_results.json").write_text(
+        json.dumps({"results": [{"status": "pass"}] * 4}), encoding="utf-8"
+    )
+
+    def fake_run(cmd, env, capture_output, text, check):
+        # Simulate dbt crashing before it writes any new artifacts
+        return sp.CompletedProcess(cmd, 2, stdout="", stderr="Could not find profile")
+
+    monkeypatch.setattr(dbt_runner.subprocess, "run", fake_run)
+    result = dbt_runner.run_dbt_tests(
+        target_config={"host": "127.0.0.1", "port": 5432},
+        project_dir=str(tmp_path),
+    )
+    assert not (target / "run_results.json").exists()
+    assert result["total"] == 0
+    assert result["verified"] is False
+    assert result["f_tests"] == 1.0
 
 
 def test_parse_dbt_run_results_from_cli_logs():
