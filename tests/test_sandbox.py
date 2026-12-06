@@ -159,7 +159,7 @@ def test_sandbox_container_lifecycle():
     with sandbox as active_sandbox:
         params = active_sandbox.connection_params
         assert params is not None
-        assert params["host"] == "localhost"
+        assert params["host"] == "127.0.0.1"  # sandbox is published on loopback only
         assert params["port"] > 1024
         assert params["dbname"] == "test_shadow_db"
 
