@@ -156,7 +156,7 @@ def test_webhook_failure_endpoint_success(client):
             "tier": "TIER_1_AUTO_FIX",
             "risk_score": 0.18,
             "hard_gates_passed": True,
-            "reasons": ["Risk score 0.18 is below Tier 1 ceiling 0.20"],
+            "reasons": ["Risk score 0.18 is below Tier 1 ceiling 0.30"],
             "patched_sql": "SELECT id, contact_number AS customer_phone FROM raw.raw_customers",
         }
 

@@ -49,20 +49,22 @@ def _sample_pipeline_result(tier: str = "TIER_1_AUTO_FIX") -> dict:
         return {
             "failure_class": "column_rename",
             "model_name": "stg_customers",
-            "patched_sql": "SELECT id AS customer_id, contact_number AS customer_phone, email FROM raw.raw_customers",
-            "c_ast": 0.84,
-            "s_name": 0.59,
+            "patched_sql": "SELECT id AS customer_id, customer_phone_number AS customer_phone, email FROM raw.raw_customers",
+            "c_ast": 0.97,
+            "s_name": 0.93,
             "t_compat": 1.0,
             "i_catalog": 1.0,
             "ast_rule_valid": True,
             "f_tests": 0.0,
             "tests_passed": 4,
             "tests_total": 4,
-            "d_impact": 0.20,
-            "risk_score": 0.18,
+            "d_impact": 0.2891,
+            "u_ast": 0.15,
+            "t_risk": 0.0,
+            "risk_score": 0.1756,
             "tier": "TIER_1_AUTO_FIX",
             "hard_gates_passed": True,
-            "reasons": ["Risk score 0.1800 is below Tier 1 ceiling 0.20; safe for autonomous inline patch"],
+            "reasons": ["Risk score 0.1756 is below Tier 1 ceiling 0.30; safe for autonomous inline patch"],
         }
     elif tier == "TIER_2_ASSIST":
         return {
@@ -77,8 +79,10 @@ def _sample_pipeline_result(tier: str = "TIER_1_AUTO_FIX") -> dict:
             "f_tests": 0.0,
             "tests_passed": 4,
             "tests_total": 4,
-            "d_impact": 0.20,
-            "risk_score": 0.10,
+            "d_impact": 0.2891,
+            "u_ast": 0.0,
+            "t_risk": 0.0,
+            "risk_score": 0.1156,
             "tier": "TIER_2_ASSIST",
             "hard_gates_passed": True,
             "reasons": ["Mandatory Tier 2 Assist override triggered by high-impact drift class 'nullability'"],
@@ -96,7 +100,7 @@ def _sample_pipeline_result(tier: str = "TIER_1_AUTO_FIX") -> dict:
             "f_tests": 0.50,
             "tests_passed": 2,
             "tests_total": 4,
-            "d_impact": 0.40,
+            "d_impact": 0.4582,
             "risk_score": 1.0,
             "tier": "TIER_3_FALLBACK",
             "hard_gates_passed": False,
@@ -128,7 +132,11 @@ def test_build_audit_markdown_includes_metrics_and_diff():
     assert "F_tests" in md
     assert "4 / 4" in md
     assert "Risk Score" in md
-    assert "0.10" in md
+    assert "0.12" in md
+    assert "0.4*D_impact + 0.4*U_ast + 0.2*T_risk" in md
+    assert "D_impact=0.29" in md
+    assert "U_ast=0.00" in md
+    assert "T_risk=0.00" in md
     assert "Mandatory Tier 2 Assist override" in md
     assert "```diff" in md
     assert "+    contact_number AS customer_phone," in md

@@ -1,7 +1,7 @@
 """End-to-End Pipeline Integration Test Suite for DriftOps.
 
 Tests:
-1. End-to-end Column Rename repair pipeline routing to TIER_1_AUTO_FIX.
+1. End-to-end high-confidence Column Rename repair pipeline routing to TIER_1_AUTO_FIX.
 2. Escalation to TIER_3_FALLBACK when AST safety rules are violated.
 3. Escalation to TIER_3_FALLBACK when empirical dbt test assertions fail.
 4. CLI runlog formatting and output verification.
@@ -32,7 +32,11 @@ def is_docker_available() -> bool:
 
 @pytest.mark.skipif(not is_docker_available(), reason="Docker daemon is not reachable")
 def test_e2e_valid_column_rename_tier_1_auto_fix():
-    """Verify end-to-end Column Rename pipeline routes to TIER_1_AUTO_FIX."""
+    """Verify end-to-end high-confidence Column Rename pipeline routes to TIER_1_AUTO_FIX.
+
+    customer_phone -> customer_phone_number: C_AST ~0.97 (U_ast ~0.13), N=1 (D_impact 0.2891),
+    lossless type -> R = 0.4*0.2891 + 0.4*0.1335 = 0.169 < 0.30.
+    """
     broken_sql = (
         "SELECT\n"
         "    id AS customer_id,\n"
@@ -45,19 +49,19 @@ def test_e2e_valid_column_rename_tier_1_auto_fix():
     result = run_drift_repair_pipeline(
         broken_sql=broken_sql,
         old_column="customer_phone",
-        new_column="contact_number",
+        new_column="customer_phone_number",
         model_name="stg_customers",
         n_downstream=1,
         failure_class="column_rename",
     )
 
     # 1. Verify AST transform
-    assert "contact_number AS customer_phone" in result["patched_sql"]
+    assert "customer_phone_number AS customer_phone" in result["patched_sql"]
     assert result["ast_rule_valid"] is True
 
     # 2. Verify Confidence and Impact Scores
-    assert result["c_ast"] >= 0.80
-    assert result["d_impact"] == 0.20
+    assert result["c_ast"] >= 0.95
+    assert result["d_impact"] == 0.2891
 
     # 3. Verify Sandbox & Test Outcomes
     assert result["f_tests"] == 0.0
@@ -67,7 +71,7 @@ def test_e2e_valid_column_rename_tier_1_auto_fix():
     # 4. Verify Decision Routing
     assert result["hard_gates_passed"] is True
     assert result["tier"] == "TIER_1_AUTO_FIX"
-    assert result["risk_score"] < 0.20
+    assert result["risk_score"] < 0.30
 
 
 def test_e2e_ast_rules_violation_escalates_to_tier_3():
@@ -142,8 +146,8 @@ def test_e2e_cli_runlog_formatting():
         "patched_sql": "SELECT contact_number AS customer_phone FROM raw.raw_customers",
         "old_column": "customer_phone",
         "new_column": "contact_number",
-        "c_ast": 0.92,
-        "s_name": 0.80,
+        "c_ast": 0.97,
+        "s_name": 0.925,
         "t_compat": 1.0,
         "i_catalog": 1.0,
         "ast_rule_valid": True,
@@ -151,8 +155,10 @@ def test_e2e_cli_runlog_formatting():
         "tests_total": 4,
         "tests_passed": 4,
         "tests_failed": 0,
-        "d_impact": 0.40,
-        "risk_score": 0.24,
+        "d_impact": 0.2891,
+        "u_ast": 0.15,
+        "t_risk": 0.0,
+        "risk_score": 0.1756,
         "tier": "TIER_1_AUTO_FIX",
         "hard_gates_passed": True,
         "class_override": False,
@@ -169,5 +175,6 @@ def test_e2e_cli_runlog_formatting():
     assert "[5] SANDBOX EXECUTION" in log_output
     assert "[6] HARD SAFETY GATES" in log_output
     assert "[7] RISK SCORE (R)" in log_output
+    assert "0.18 (D_impact=0.29, U_ast=0.15, T_risk=0.00)" in log_output
     assert "[8] SYSTEM DECISION" in log_output
     assert "TIER 1 (AUTO-FIX)" in log_output
