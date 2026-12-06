@@ -110,8 +110,9 @@ def format_runlog(res: Dict[str, Any]) -> str:
         reasons_list = res.get("reasons", ["Failed safety invariant"])
         gates_str = f"{RED}FAILED: {'; '.join(reasons_list)}{RESET}"
 
-    d_impact = res.get("d_impact", 0.20)
-    one_minus_c = round(1.0 - c_ast, 4)
+    d_impact = res.get("d_impact", 0.0)
+    u_ast = res.get("u_ast", 0.0)
+    t_risk = res.get("t_risk", round(1.0 - t_compat, 4))
     risk_score = res.get("risk_score", 0.0)
 
     tier = res.get("tier", "TIER_3_FALLBACK")
@@ -153,7 +154,7 @@ def format_runlog(res: Dict[str, Any]) -> str:
 [4] AST RULES VALID    : {ast_rules_str}
 [5] SANDBOX EXECUTION  : {sandbox_str}
 [6] HARD SAFETY GATES  : {gates_str}
-[7] RISK SCORE (R)     : {risk_score:.2f} (D_impact={d_impact:.2f}, 1-C_AST={one_minus_c:.2f})
+[7] RISK SCORE (R)     : {risk_score:.2f} (D_impact={d_impact:.2f}, U_ast={u_ast:.2f}, T_risk={t_risk:.2f})
 [8] SYSTEM DECISION    : {decision_str}{remediation_line}
 ==============================================================="""
     return runlog

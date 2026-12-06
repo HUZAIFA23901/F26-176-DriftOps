@@ -51,7 +51,8 @@ def test_dashboard_imports_and_scenario_coverage():
 def test_execute_dashboard_pipeline_across_all_scenarios():
     """Verify every Tab 1 scenario executes cleanly with expected tier & GitOps action."""
     expected_tiers = {
-        "Class 1: Column Rename (customer_phone -> contact_number)": ("TIER_1_AUTO_FIX", "PR_AUTO_MERGED"),
+        # Weak lexical match near the C_AST floor (U_ast ~0.82) -> R ~0.44
+        "Class 1: Column Rename (customer_phone -> contact_number)": ("TIER_2_ASSIST", "PR_ASSIST_OPENED"),
         "Class 2A: Type Shift — Upstream BIGINT -> INTEGER (lossless restore)": ("TIER_1_AUTO_FIX", "PR_AUTO_MERGED"),
         "Class 2B: Type Shift — Upstream VARCHAR -> INTEGER (restore needs review)": ("TIER_2_ASSIST", "PR_ASSIST_OPENED"),
         "Class 3: Dropped Column (legacy_fax_number)": ("TIER_2_ASSIST", "PR_ASSIST_OPENED"),
@@ -75,13 +76,19 @@ def test_dashboard_blast_radius_escalates_tier_and_risk():
     """Verify increasing n_downstream elevates D_impact, Risk Score, and Execution Tier."""
     scenario = "Class 1: Column Rename (customer_phone -> contact_number)"
     low_blast = execute_dashboard_pipeline(scenario, n_downstream=1, use_mock_sandbox=True)
-    high_blast = execute_dashboard_pipeline(scenario, n_downstream=5, use_mock_sandbox=True)
+    high_blast = execute_dashboard_pipeline(scenario, n_downstream=10, use_mock_sandbox=True)
 
-    assert low_blast["d_impact"] == 0.20
+    # D_impact = min(1, log2(1 + N) / log2(11))
+    assert low_blast["d_impact"] == 0.2891
     assert high_blast["d_impact"] == 1.00
     assert high_blast["risk_score"] > low_blast["risk_score"]
-    assert low_blast["tier"] == "TIER_1_AUTO_FIX"
-    assert high_blast["tier"] == "TIER_2_ASSIST"
+    assert low_blast["tier"] == "TIER_2_ASSIST"
+    assert high_blast["tier"] == "TIER_3_FALLBACK"
+
+    # A lossless Class 2 restore escalates from Tier 1 to Tier 2 as the blast radius grows
+    lossless = "Class 2A: Type Shift — Upstream BIGINT -> INTEGER (lossless restore)"
+    assert execute_dashboard_pipeline(lossless, n_downstream=1, use_mock_sandbox=True)["tier"] == "TIER_1_AUTO_FIX"
+    assert execute_dashboard_pipeline(lossless, n_downstream=10, use_mock_sandbox=True)["tier"] == "TIER_2_ASSIST"
 
 
 def test_preflight_tab_helper_multi_drift_scan():
@@ -117,8 +124,8 @@ def test_webhook_tab_helper_simulation():
     )
     assert resp["status"] == "processed"
     assert resp["detected_class"] == "column_rename"
-    assert resp["decision_summary"]["tier"] == "TIER_1_AUTO_FIX"
-    assert resp["decision_summary"]["remediation"]["action_type"] == "PR_AUTO_MERGED"
+    assert resp["decision_summary"]["tier"] == "TIER_2_ASSIST"
+    assert resp["decision_summary"]["remediation"]["action_type"] == "PR_ASSIST_OPENED"
 
 
 def test_hard_gates_table_banner_and_audit_entry():
@@ -170,4 +177,6 @@ def test_streamlit_multi_tab_app_renders_cleanly():
     assert any("DriftOps" in t.value for t in at.title)
     assert len(at.tabs) == 3
     assert len(at.metric) == 4
-    assert len(at.success) == 1
+    # Default scenario (Class 1, customer_phone -> contact_number, N=1) is Tier 2 -> warning banner
+    assert len(at.success) == 0
+    assert len(at.warning) == 1

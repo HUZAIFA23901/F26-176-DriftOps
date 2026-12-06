@@ -21,8 +21,11 @@ from typing import Any, Dict, List, Optional, Set
 import psycopg2
 
 from src.compiler.cast_calculator import (
+    AMBIGUITY_REASON,
+    apply_ambiguity_penalty,
     calculate_name_similarity,
     calculate_type_compatibility,
+    is_ambiguous_rename,
 )
 
 # Standardized PostgreSQL data type normalization map
@@ -127,6 +130,7 @@ class DriftEvent:
     failure_class: str
     payload: Dict[str, Any]
     confidence: float = 1.0
+    reasons: List[str] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         """Convert drift event to a dictionary."""
@@ -190,6 +194,8 @@ def detect_schema_drift(
 
     Detects and classifies discrepancies into 5 standard failure classes:
     1. column_rename: Column disappeared from baseline and appears in live with >=0.70 similarity.
+       If the runner-up candidate is within 0.05 similarity of the best, the rename is
+       ambiguous: confidence is multiplied by 0.85 and an "ambiguous rename candidates" reason is added.
     2. type_shift: Column exists in both schemas but data_type differs.
     3. column_drop_add: Columns dropped without rename match, or newly added columns.
     4. nullability: Column loosened from NOT NULL (is_nullable=False) to NULLABLE (is_nullable=True).
@@ -284,6 +290,8 @@ def detect_schema_drift(
         for old_col in list(missing_col_names):
             best_new: Optional[str] = None
             best_sim: float = 0.0
+            runner_up_new: Optional[str] = None
+            runner_up_sim: float = 0.0
 
             for new_col in list(new_col_names):
                 if new_col in renamed_new:
@@ -299,23 +307,37 @@ def detect_schema_drift(
                 # Must be compatible type and meet similarity threshold
                 if compat > 0.0 and sim >= rename_similarity_threshold:
                     if sim > best_sim:
+                        runner_up_sim, runner_up_new = best_sim, best_new
                         best_sim = sim
                         best_new = new_col
+                    elif sim > runner_up_sim:
+                        runner_up_sim = sim
+                        runner_up_new = new_col
 
             if best_new is not None:
                 renamed_old.add(old_col)
                 renamed_new.add(best_new)
+                rename_payload: Dict[str, Any] = {
+                    "old_col": old_col,
+                    "new_col": best_new,
+                    "old_column": old_col,
+                    "new_column": best_new,
+                }
+                confidence = round(best_sim, 4)
+                reasons: List[str] = []
+                if runner_up_new is not None and is_ambiguous_rename(best_sim, runner_up_sim):
+                    confidence = apply_ambiguity_penalty(confidence)
+                    reasons.append(AMBIGUITY_REASON)
+                    rename_payload["ambiguous_rename"] = True
+                    rename_payload["runner_up_column"] = runner_up_new
+                    rename_payload["runner_up_similarity"] = round(runner_up_sim, 4)
                 events.append(
                     DriftEvent(
                         table_name=table_name,
                         failure_class="column_rename",
-                        payload={
-                            "old_col": old_col,
-                            "new_col": best_new,
-                            "old_column": old_col,
-                            "new_column": best_new,
-                        },
-                        confidence=round(best_sim, 4),
+                        payload=rename_payload,
+                        confidence=confidence,
+                        reasons=reasons,
                     )
                 )
 

@@ -385,3 +385,104 @@ def test_schema_serialization_helpers():
     event_dict = event.dict()
     assert event_dict["failure_class"] == "type_shift"
     assert event_dict["confidence"] == 0.99
+
+
+# ==============================================================================
+# 10. Class 1 Rename Ambiguity Penalty
+#     Runner-up similarity within 0.05 of the best -> confidence x 0.85
+# ==============================================================================
+
+def _rename_schemas(candidates):
+    baseline = {
+        "raw_customers": TableSchema(
+            table_name="raw_customers",
+            columns={
+                "id": ColumnSchema(name="id", data_type="integer", is_nullable=False),
+                "customer_phone": ColumnSchema(name="customer_phone", data_type="varchar"),
+            },
+        )
+    }
+    live_cols = {"id": ColumnSchema(name="id", data_type="integer", is_nullable=False)}
+    for cand in candidates:
+        live_cols[cand] = ColumnSchema(name=cand, data_type="varchar")
+    live = {"raw_customers": TableSchema(table_name="raw_customers", columns=live_cols)}
+    return baseline, live
+
+
+def _rename_event(events):
+    renames = [e for e in events if e.failure_class == "column_rename"]
+    assert len(renames) == 1
+    return renames[0]
+
+
+def test_ambiguity_penalty_fires_for_close_candidates():
+    """customer_phone vs {customer_phone_no, customer_phone_nr}: both score 0.9647 -> ambiguous."""
+    from src.compiler.cast_calculator import calculate_name_similarity
+
+    best = calculate_name_similarity("customer_phone", "customer_phone_no")
+    runner_up = calculate_name_similarity("customer_phone", "customer_phone_nr")
+    assert best - runner_up <= 0.05
+
+    baseline, live = _rename_schemas(["customer_phone_no", "customer_phone_nr"])
+    event = _rename_event(detect_schema_drift(baseline, live))
+
+    assert event.payload["new_col"] == "customer_phone_no"
+    assert event.payload["ambiguous_rename"] is True
+    assert event.payload["runner_up_column"] == "customer_phone_nr"
+    assert event.confidence == round(round(best, 4) * 0.85, 4)
+    assert "ambiguous rename candidates" in event.reasons
+
+
+def test_ambiguity_penalty_does_not_fire_for_customer_email_vs_phone_no():
+    """customer_phone vs {customer_email, customer_phone_no}: gap is 0.965 - 0.886 = 0.079 > 0.05.
+
+    customer_email is a valid runner-up (>= 0.70 similarity, compatible type), but it is
+    clearly behind customer_phone_no, so the rename is not ambiguous.
+    """
+    from src.compiler.cast_calculator import calculate_name_similarity
+
+    best = calculate_name_similarity("customer_phone", "customer_phone_no")
+    runner_up = calculate_name_similarity("customer_phone", "customer_email")
+    assert runner_up >= 0.70
+    assert best - runner_up > 0.05
+
+    baseline, live = _rename_schemas(["customer_email", "customer_phone_no"])
+    event = _rename_event(detect_schema_drift(baseline, live))
+
+    assert event.payload["new_col"] == "customer_phone_no"
+    assert "ambiguous_rename" not in event.payload
+    assert event.confidence == round(best, 4)
+    assert event.reasons == []
+
+
+def test_ambiguity_penalty_single_candidate_is_not_ambiguous():
+    """A rename with only one candidate never receives the penalty."""
+    baseline, live = _rename_schemas(["customer_phone_no"])
+    event = _rename_event(detect_schema_drift(baseline, live))
+    assert event.reasons == []
+    assert event.confidence == 0.9647
+
+
+def test_ambiguity_penalty_applied_to_c_ast_in_pipeline():
+    """The pre-flight ambiguity flag multiplies C_AST by 0.85 and surfaces the reason."""
+    from src.compiler.cast_calculator import compute_c_ast
+    from src.orchestrator.runner import run_preflight_pipeline
+
+    baseline, live = _rename_schemas(["customer_phone_no", "customer_phone_nr"])
+    reports = run_preflight_pipeline(
+        baseline_manifest=baseline,
+        live_schema=live,
+        model_sql_map={"raw_customers": "SELECT id, customer_phone FROM raw_customers"},
+        mock_sandbox_result={"f_tests": 0.0, "total": 4, "passed": 4, "failed": 0},
+        enable_remediation=False,
+    )
+    rename = next(r for r in reports if r["failure_class"] == "column_rename")
+    result = rename["pipeline_result"]
+
+    unpenalised = compute_c_ast("customer_phone", "customer_phone_no")
+    assert result["c_ast"] == round(unpenalised * 0.85, 4)
+    assert result["c_ast"] == compute_c_ast("customer_phone", "customer_phone_no", ambiguous=True)
+    assert any("ambiguous rename candidates" in r for r in result["reasons"])
+    # Penalised C_AST still clears the 0.80 floor, but the extra uncertainty forces review
+    assert result["hard_gates_passed"] is True
+    assert result["tier"] == "TIER_2_ASSIST"

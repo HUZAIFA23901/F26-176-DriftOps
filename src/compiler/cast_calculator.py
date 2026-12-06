@@ -4,6 +4,11 @@ Calculates composite AST repair confidence combining lexical Jaro-Winkler distan
 data type compatibility, and catalog ordinal invariants:
 C_AST = 0.4 * S_name + 0.4 * T_compat + 0.2 * I_catalog
 
+Class 1 renames are additionally penalised when the choice of target column is
+ambiguous: if the runner-up candidate's name similarity is within
+AMBIGUITY_MARGIN (0.05) of the best one, C_AST is multiplied by
+AMBIGUITY_PENALTY (0.85).
+
 Project ID: F26-176-DriftOps
 Module: src/compiler/cast_calculator.py
 """
@@ -21,6 +26,22 @@ except (ImportError, AttributeError):
     except (ImportError, AttributeError):
         # Fallback pure-python implementation if needed
         _jaro_winkler_fn = None
+
+# Class 1 rename ambiguity penalty
+AMBIGUITY_MARGIN = 0.05
+AMBIGUITY_PENALTY = 0.85
+AMBIGUITY_REASON = "ambiguous rename candidates"
+
+
+def is_ambiguous_rename(best_similarity: float, second_similarity: float) -> bool:
+    """Return True when the runner-up rename candidate is within AMBIGUITY_MARGIN of the best."""
+    return (best_similarity - second_similarity) <= AMBIGUITY_MARGIN + 1e-9
+
+
+def apply_ambiguity_penalty(confidence: float) -> float:
+    """Scale a confidence score by AMBIGUITY_PENALTY for an ambiguous rename."""
+    return round(max(0.0, min(1.0, confidence * AMBIGUITY_PENALTY)), 4)
+
 
 # Normalized type mappings for PostgreSQL
 TYPE_ALIASES: Dict[str, str] = {
@@ -161,11 +182,13 @@ def compute_c_ast(
     source_type: str = "VARCHAR",
     target_type: str = "VARCHAR",
     attnum_match: bool = True,
+    ambiguous: bool = False,
 ) -> float:
     """Compute composite AST structural confidence score C_AST.
 
     Formula:
         C_AST = 0.4 * S_name + 0.4 * T_compat + 0.2 * I_catalog
+        C_AST = C_AST * 0.85 when the rename candidate is ambiguous
 
     Args:
         old_name: Original column identifier name.
@@ -173,6 +196,7 @@ def compute_c_ast(
         source_type: Original data type.
         target_type: Candidate data type.
         attnum_match: Whether catalog position ordinal matched.
+        ambiguous: Whether a second rename candidate scored within AMBIGUITY_MARGIN.
 
     Returns:
         Confidence score C_AST clamped to [0.0, 1.0].
@@ -186,4 +210,7 @@ def compute_c_ast(
     i_catalog = calculate_catalog_invariant(attnum_match)
 
     c_ast = (alpha * s_name) + (beta * t_compat) + (gamma * i_catalog)
-    return round(max(0.0, min(1.0, c_ast)), 4)
+    c_ast = round(max(0.0, min(1.0, c_ast)), 4)
+    if ambiguous:
+        c_ast = apply_ambiguity_penalty(c_ast)
+    return c_ast

@@ -57,16 +57,41 @@ class Settings(BaseSettings):
         description="Minimum structural AST similarity score (C_AST) required to pass the hard gate",
     )
     TIER_1_MAX_RISK: float = Field(
-        default=0.20,
+        default=0.30,
         ge=0.0,
         le=1.0,
-        description="Upper risk threshold for autonomous Tier 1 inline repairs",
+        description="Tier 1 autonomous repair when R < TIER_1_MAX_RISK",
     )
     TIER_2_MAX_RISK: float = Field(
-        default=0.60,
+        default=0.70,
         ge=0.0,
         le=1.0,
-        description="Upper risk threshold for bounded Tier 2 candidate repairs",
+        description="Tier 2 bounded review when TIER_1_MAX_RISK <= R < TIER_2_MAX_RISK; Tier 3 at or above",
+    )
+
+    # Risk Score Model: R = w_D * D_impact + w_U * U_ast + w_T * T_risk
+    RISK_WEIGHT_D_IMPACT: float = Field(
+        default=0.4,
+        ge=0.0,
+        le=1.0,
+        description="Weight of the logarithmic DAG blast radius D_impact in R",
+    )
+    RISK_WEIGHT_U_AST: float = Field(
+        default=0.4,
+        ge=0.0,
+        le=1.0,
+        description="Weight of the floor-rescaled structural uncertainty U_ast in R",
+    )
+    RISK_WEIGHT_T_RISK: float = Field(
+        default=0.2,
+        ge=0.0,
+        le=1.0,
+        description="Weight of the type-cast risk T_risk = 1 - T_compat in R",
+    )
+    D_IMPACT_N_SAT: int = Field(
+        default=10,
+        ge=1,
+        description="Downstream model count at which D_impact saturates to 1.0",
     )
 
     # GitHub & App Settings
@@ -128,10 +153,21 @@ class Settings(BaseSettings):
     @field_validator("TIER_2_MAX_RISK")
     @classmethod
     def validate_tier_order(cls, v: float, info) -> float:
-        tier_1 = info.data.get("TIER_1_MAX_RISK", 0.20)
+        tier_1 = info.data.get("TIER_1_MAX_RISK", 0.30)
         if v < tier_1:
             raise ValueError(f"TIER_2_MAX_RISK ({v}) cannot be lower than TIER_1_MAX_RISK ({tier_1})")
         return v
+
+    @model_validator(mode="after")
+    def validate_risk_weights(self) -> "Settings":
+        """Risk weights must sum to 1.0 so that R stays within [0, 1]."""
+        total = self.RISK_WEIGHT_D_IMPACT + self.RISK_WEIGHT_U_AST + self.RISK_WEIGHT_T_RISK
+        if abs(total - 1.0) > 1e-6:
+            raise ValueError(
+                f"Risk weights must sum to 1.0 (RISK_WEIGHT_D_IMPACT + RISK_WEIGHT_U_AST + "
+                f"RISK_WEIGHT_T_RISK = {total:.4f})"
+            )
+        return self
 
     model_config = SettingsConfigDict(
         env_file=".env",

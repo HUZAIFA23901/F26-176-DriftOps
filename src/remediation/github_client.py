@@ -87,6 +87,8 @@ def build_audit_markdown(
 
     risk_score = float(pipeline_result.get("risk_score", 1.0))
     d_impact = float(pipeline_result.get("d_impact", 0.0))
+    u_ast = float(pipeline_result.get("u_ast", 0.0))
+    t_risk = float(pipeline_result.get("t_risk", 1.0 - t_compat))
     reasons: List[str] = list(pipeline_result.get("reasons") or [])
 
     lines: List[str] = [
@@ -112,7 +114,7 @@ def build_audit_markdown(
         f"| **Structural Confidence (`C_AST`)** | `{c_ast:.2f}` | `S_name={s_name:.2f}`, `T_compat={t_compat:.2f}`, `I_catalog={i_catalog:.2f}` |",
         f"| **Sandbox Execution (`F_tests`)** | `{f_tests:.2f}` | Tests Passed: `{tests_passed} / {tests_total}` |",
         f"| **AST Rules Status** | `{ast_status}` | Deterministic SQL safety & clause invariance check |",
-        f"| **Composite Risk Score (`R`)** | `{risk_score:.2f}` | `D_impact={d_impact:.2f}`, `1 - C_AST={1.0 - c_ast:.2f}` |",
+        f"| **Composite Risk Score (`R`)** | `{risk_score:.2f}` | `0.4*D_impact + 0.4*U_ast + 0.2*T_risk`: `D_impact={d_impact:.2f}`, `U_ast={u_ast:.2f}`, `T_risk={t_risk:.2f}` |",
         "",
     ])
 

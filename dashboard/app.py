@@ -25,7 +25,9 @@ _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
+from src.config import get_settings
 from src.detector.preflight import ColumnSchema, TableSchema
+from src.gate.risk_calculator import explain_risk_breakdown
 from src.orchestrator.runner import run_drift_repair_pipeline, run_preflight_pipeline
 
 
@@ -690,6 +692,8 @@ def _render_single_drift_tab(
     f_tests = float(res.get("f_tests", 1.0))
     risk_score = float(res.get("risk_score", 1.0))
     d_impact = float(res.get("d_impact", 0.0))
+    u_ast = float(res.get("u_ast", 0.0))
+    t_risk = float(res.get("t_risk", 1.0 - t_compat))
 
     m1, m2, m3, m4 = st.columns(4)
     with m1:
@@ -700,7 +704,9 @@ def _render_single_drift_tab(
         st.caption(f"F_tests Failure Ratio = {f_tests:.2f}")
     with m3:
         st.metric("Risk Score (R)", f"{risk_score:.2f}")
-        st.caption(f"D_impact = {d_impact:.2f} (n_downstream={n_downstream})")
+        st.caption(
+            f"D_impact={d_impact:.2f} (n={n_downstream}) | U_ast={u_ast:.2f} | T_risk={t_risk:.2f}"
+        )
     with m4:
         st.metric("GitOps Action", action_type)
         branch_lbl = git_patch.get("branch_name") or "No patch branch (Escalation)"
@@ -732,6 +738,26 @@ def _render_single_drift_tab(
     with gates_left:
         st.table(build_hard_gates_table(res))
     with gates_right:
+        settings = get_settings()
+        st.markdown("**Risk Score Breakdown**")
+        st.markdown(
+            "`R = 0.4·D_impact + 0.4·U_ast + 0.2·T_risk` — "
+            f"Tier 1 if R < {settings.TIER_1_MAX_RISK:.2f}, Tier 2 if R < {settings.TIER_2_MAX_RISK:.2f}, "
+            "Tier 3 otherwise. Hard gates and class overrides are checked first."
+        )
+        if res.get("hard_gates_passed"):
+            breakdown = explain_risk_breakdown(
+                d_impact=d_impact,
+                c_ast=c_ast,
+                t_compat=t_compat,
+                c_ast_floor=settings.HARD_GATE_C_AST_FLOOR,
+                w_d_impact=settings.RISK_WEIGHT_D_IMPACT,
+                w_u_ast=settings.RISK_WEIGHT_U_AST,
+                w_t_risk=settings.RISK_WEIGHT_T_RISK,
+            )
+            st.caption(breakdown["explanation"])
+        else:
+            st.caption("Hard gates failed: R is not used for routing (Tier 3 Fallback).")
         st.markdown("**Audit Reasons & Sandbox Output**")
         for r in res.get("reasons") or []:
             st.markdown(f"- {r}")
@@ -943,7 +969,10 @@ def render_dashboard() -> None:
             min_value=1,
             max_value=10,
             value=1,
-            help="Controls D_impact = min(1.0, n_downstream / 5.0) across all dashboard tabs.",
+            help=(
+                "Controls the logarithmic blast radius "
+                "D_impact = min(1, log2(1 + n_downstream) / log2(1 + N_SAT)), N_SAT = 10, across all tabs."
+            ),
         )
 
         st.divider()

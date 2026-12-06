@@ -98,7 +98,7 @@ def test_proactive_e2e_column_rename_tier_1_auto_fix():
     assert report["tier"] == "TIER_1_AUTO_FIX"
     assert report["hard_gates_passed"] is True
     assert "cust_phone AS customer_phone" in report["patched_sql"]
-    assert report["risk_score"] < 0.20
+    assert report["risk_score"] < 0.30
 
 
 def test_proactive_e2e_nullability_shift_tier_2_assist():
@@ -426,8 +426,12 @@ def test_proactive_e2e_no_drift():
 # 2. Reactive Webhook Interceptor E2E Tests
 # ==============================================================================
 
-def test_reactive_e2e_column_rename_auto_fix(api_client, mocked_sandbox_dispatcher):
-    """Verify webhook with Postgres hint dispatches full pipeline to TIER_1_AUTO_FIX."""
+def test_reactive_e2e_column_rename_assist(api_client, mocked_sandbox_dispatcher):
+    """Verify webhook with Postgres hint dispatches the full pipeline and gates the rename.
+
+    customer_phone -> contact_number is a weak lexical match (S_name ~0.59, C_AST ~0.84),
+    so U_ast ~0.82 and R ~0.44 routes it to TIER_2_ASSIST.
+    """
     body = {
         "pipeline_id": "dag_prod_customers_20261122",
         "model_name": "stg_customers",
@@ -451,9 +455,9 @@ def test_reactive_e2e_column_rename_auto_fix(api_client, mocked_sandbox_dispatch
     assert data["extracted_payload"]["new_col"] == "contact_number"
 
     summary = data["decision_summary"]
-    assert summary["tier"] == "TIER_1_AUTO_FIX"
+    assert summary["tier"] == "TIER_2_ASSIST"
     assert summary["hard_gates_passed"] is True
-    assert summary["risk_score"] < 0.20
+    assert 0.30 <= summary["risk_score"] < 0.70
     assert "contact_number AS customer_phone" in summary["patched_sql"]
 
 
@@ -543,7 +547,8 @@ def test_pipeline_backward_compatibility_positional_args():
         mock_sandbox_result=mock_sandbox,
     )
 
-    assert result["tier"] == "TIER_1_AUTO_FIX"
+    # Weak lexical match near the C_AST floor -> bounded review (R ~0.44)
+    assert result["tier"] == "TIER_2_ASSIST"
     assert result["old_column"] == "customer_phone"
     assert result["new_column"] == "contact_number"
     assert "contact_number AS customer_phone" in result["patched_sql"]
@@ -568,7 +573,7 @@ def test_pipeline_backward_compatibility_keyword_args():
         mock_sandbox_result=mock_sandbox,
     )
 
-    assert result["tier"] == "TIER_1_AUTO_FIX"
+    assert result["tier"] == "TIER_2_ASSIST"
     assert result["c_ast"] >= 0.80
     assert result["hard_gates_passed"] is True
 

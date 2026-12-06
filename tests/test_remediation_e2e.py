@@ -29,7 +29,8 @@ def test_remediation_e2e_tier_1_auto_fix():
     result = run_drift_repair_pipeline(
         broken_sql=broken_sql,
         old_column="customer_phone",
-        new_column="contact_number",
+        # High-confidence rename (C_AST ~0.97) so R ~0.17 stays in Tier 1
+        new_column="customer_phone_number",
         model_name="stg_customers",
         n_downstream=1,
         failure_class="column_rename",
@@ -47,7 +48,7 @@ def test_remediation_e2e_tier_1_auto_fix():
     assert git_patch["dry_run"] is True
     assert git_patch["committed"] is False
     assert "-    customer_phone," in git_patch["unified_diff"]
-    assert "contact_number AS customer_phone" in git_patch["unified_diff"]
+    assert "customer_phone_number AS customer_phone" in git_patch["unified_diff"]
     assert "\n+" in git_patch["unified_diff"]
 
     remediation = result["remediation"]
@@ -153,7 +154,7 @@ def test_remediation_e2e_cli_runlog_and_disable_flag():
     enabled_res = run_drift_repair_pipeline(
         broken_sql=broken_sql,
         old_column="customer_phone",
-        new_column="contact_number",
+        new_column="customer_phone_number",
         mock_sandbox_result=mock_sandbox,
         enable_remediation=True,
         remediate_dry_run=True,

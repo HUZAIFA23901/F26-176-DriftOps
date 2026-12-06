@@ -20,6 +20,9 @@ import psycopg2
 from src.compiler.ast_parser import repair_column_rename
 from src.compiler.synthesizer import synthesize_repair_patch
 from src.compiler.cast_calculator import (
+    AMBIGUITY_MARGIN,
+    AMBIGUITY_PENALTY,
+    AMBIGUITY_REASON,
     calculate_name_similarity,
     calculate_type_compatibility,
     calculate_catalog_invariant,
@@ -31,6 +34,7 @@ from src.sandbox.dbt_runner import run_dbt_tests
 from src.gate.decision_engine import evaluate_patch_tier, ExecutionTier
 from src.gate.hard_gates import check_class_override
 from src.gate.risk_calculator import calculate_d_impact
+from src.config import get_settings
 from src.detector.preflight import detect_schema_drift, TableSchema, DriftEvent
 from src.remediation import apply_sql_patch_to_branch, execute_github_remediation
 
@@ -135,7 +139,7 @@ def run_drift_repair_pipeline(
         "unknown_drift",
     )
     if norm_class in unrepairable_classes:
-        d_impact = calculate_d_impact(n_downstream)
+        d_impact = calculate_d_impact(n_downstream, n_sat=get_settings().D_IMPACT_N_SAT)
         fallback_result: Dict[str, Any] = {
             "broken_sql": broken_sql,
             "patched_sql": broken_sql,
@@ -271,7 +275,7 @@ def run_drift_repair_pipeline(
             "tests_total": 0,
             "tests_passed": 0,
             "tests_failed": 0,
-            "d_impact": calculate_d_impact(n_downstream),
+            "d_impact": calculate_d_impact(n_downstream, n_sat=get_settings().D_IMPACT_N_SAT),
             "risk_score": 1.0,
             "tier": ExecutionTier.TIER_2_ASSIST.value,
             "hard_gates_passed": False,
@@ -301,7 +305,10 @@ def run_drift_repair_pipeline(
     # --------------------------------------------------------------------------
     # Step 3: AST Confidence Computation (C_AST)
     # --------------------------------------------------------------------------
+    rename_ambiguous = False
     if norm_class in ("column_rename", "class1_rename", "class_1", "rename"):
+        # Pre-flight detection flags renames whose runner-up candidate scored within 0.05
+        rename_ambiguous = bool(effective_payload.get("ambiguous_rename", False))
         s_name = calculate_name_similarity(old_col_val, new_col_val)
         t_compat = calculate_type_compatibility(src_t, tgt_t)
         i_catalog = calculate_catalog_invariant(attnum_match)
@@ -311,6 +318,7 @@ def run_drift_repair_pipeline(
             source_type=src_t,
             target_type=tgt_t,
             attnum_match=attnum_match,
+            ambiguous=rename_ambiguous,
         )
     elif norm_class in ("type_shift", "class2_type_shift", "type_narrowing", "type_widening"):
         s_name = 1.0
@@ -436,11 +444,17 @@ def run_drift_repair_pipeline(
         ast_rule_valid=ast_rule_valid,
         n_downstream=n_downstream,
         failure_class=failure_class,
+        t_compat=t_compat,
     )
 
     class_override_active = decision.class_override or requires_tier2_override
     tier_str = decision.tier.value if hasattr(decision.tier, "value") else str(decision.tier)
     reasons = list(decision.reasons)
+    if rename_ambiguous:
+        reasons.append(
+            f"{AMBIGUITY_REASON}: runner-up '{effective_payload.get('runner_up_column', '?')}' scored within "
+            f"{AMBIGUITY_MARGIN:.2f} of '{new_col_val}'; C_AST multiplied by {AMBIGUITY_PENALTY:.2f}"
+        )
 
     # If hard gates passed and tier2 override is triggered, enforce TIER_2_ASSIST
     if decision.hard_gates_passed and class_override_active:
@@ -468,6 +482,8 @@ def run_drift_repair_pipeline(
         "tests_passed": tests_passed,
         "tests_failed": tests_failed,
         "d_impact": decision.d_impact,
+        "u_ast": decision.u_ast,
+        "t_risk": decision.t_risk,
         "risk_score": decision.risk_score,
         "tier": tier_str,
         "hard_gates_passed": decision.hard_gates_passed,
@@ -586,7 +602,8 @@ def run_preflight_pipeline(
                 "tier": ExecutionTier.TIER_3_FALLBACK.value,
                 "risk_score": 1.0,
                 "hard_gates_passed": False,
-                "reasons": [f"No matching dbt model SQL found for drifted table '{event.table_name}'"],
+                "reasons": list(event.reasons)
+                + [f"No matching dbt model SQL found for drifted table '{event.table_name}'"],
                 "pipeline_result": {},
             })
             continue

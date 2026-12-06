@@ -16,8 +16,12 @@ def test_default_settings():
     assert settings.DOCKER_SOCKET == "unix:///var/run/docker.sock"
     assert settings.SANDBOX_POSTGRES_IMAGE == "postgres:15-alpine"
     assert settings.HARD_GATE_C_AST_FLOOR == 0.80
-    assert settings.TIER_1_MAX_RISK == 0.20
-    assert settings.TIER_2_MAX_RISK == 0.60
+    assert settings.TIER_1_MAX_RISK == 0.30
+    assert settings.TIER_2_MAX_RISK == 0.70
+    assert settings.RISK_WEIGHT_D_IMPACT == 0.4
+    assert settings.RISK_WEIGHT_U_AST == 0.4
+    assert settings.RISK_WEIGHT_T_RISK == 0.2
+    assert settings.D_IMPACT_N_SAT == 10
     assert settings.GITHUB_TOKEN == "mock_token"
     assert settings.LOG_LEVEL == "INFO"
 
@@ -54,6 +58,29 @@ def test_threshold_bounds():
 
     with pytest.raises(ValidationError):
         Settings(TIER_1_MAX_RISK=-0.1)
+
+    with pytest.raises(ValidationError):
+        Settings(D_IMPACT_N_SAT=0)
+
+
+def test_risk_weights_must_sum_to_one():
+    """Verify risk weights are configurable but must sum to 1.0."""
+    custom = Settings(RISK_WEIGHT_D_IMPACT=0.5, RISK_WEIGHT_U_AST=0.3, RISK_WEIGHT_T_RISK=0.2)
+    assert custom.RISK_WEIGHT_D_IMPACT == 0.5
+
+    with pytest.raises(ValidationError):
+        Settings(RISK_WEIGHT_D_IMPACT=0.5, RISK_WEIGHT_U_AST=0.5, RISK_WEIGHT_T_RISK=0.2)
+
+
+def test_risk_model_settings_from_environment(monkeypatch):
+    """Verify thresholds and N_SAT can be configured through environment variables."""
+    monkeypatch.setenv("TIER_1_MAX_RISK", "0.25")
+    monkeypatch.setenv("TIER_2_MAX_RISK", "0.65")
+    monkeypatch.setenv("D_IMPACT_N_SAT", "20")
+    settings = Settings()
+    assert settings.TIER_1_MAX_RISK == 0.25
+    assert settings.TIER_2_MAX_RISK == 0.65
+    assert settings.D_IMPACT_N_SAT == 20
 
 
 def test_singleton_get_settings():
