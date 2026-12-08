@@ -123,7 +123,7 @@ driftops-core/
 ├── requirements.txt             # Project dependencies
 ├── dashboard/
 │   ├── __init__.py
-│   └── app.py                   # Multi-tab Dual-Mode Streamlit UI + Session Audit Log
+│   └── app.py                   # Streamlit UI: Repair, Pre-flight scan, Webhook, History tabs
 ├── src/
 │   ├── config.py                # Pydantic settings & risk gate thresholds
 │   ├── compiler/                # sqlglot AST parser, C_AST calculator, rules & synthesizer

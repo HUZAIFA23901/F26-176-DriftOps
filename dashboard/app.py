@@ -1,10 +1,11 @@
-"""Interactive Multi-Tab Dual-Mode Streamlit Dashboard for DriftOps.
+"""Streamlit dashboard for DriftOps.
 
-Provides a 3-tab executive workspace:
-- Tab 1: Single-Drift Repair & Gate Studio (all 7 failure classes + live SQL editor)
-- Tab 2: Proactive Pre-flight Monitor (baseline vs live schema diffs & multi-drift scan)
-- Tab 3: Reactive Webhook Simulator (live FastAPI TestClient webhook log ingestion)
-Plus a real-time Session Audit Log tracking every evaluated drift repair.
+Four tabs, each showing results the same way (decision card, three key
+numbers, the SQL change, then details on demand):
+- Repair: run any of the 7 drift-class scenarios (SQL editable)
+- Pre-flight scan: compare expected vs live schema and repair each drift
+- Webhook: send a dbt / PostgreSQL error to the failure webhook
+- History: every run in this browser session
 
 Launch via CLI:
     python main.py --dashboard
@@ -573,16 +574,16 @@ def format_tier_banner(tier: str, failure_class: str) -> Tuple[str, str]:
     if tier == "TIER_1_AUTO_FIX":
         return (
             "success",
-            f"TIER 1 (AUTO-FIX) APPROVED — Safe structural repair for `{failure_class}` verified and auto-merged cleanly.",
+            f"✅ **Tier 1 · Auto-fix.** The `{failure_class}` repair passed every check and was applied.",
         )
     if tier == "TIER_2_ASSIST":
         return (
             "warning",
-            f"TIER 2 (ASSIST) PR REVIEW — Repair for `{failure_class}` passed shadow tests; awaiting human sign-off on Pull Request.",
+            f"👀 **Tier 2 · Needs review.** The `{failure_class}` repair passed its tests, but a person should approve it.",
         )
     return (
         "error",
-        f"TIER 3 (FALLBACK) HARD BLOCK — Automated repair halted for `{failure_class}`; escalated to Data Engineering via GitHub Issue.",
+        f"⛔ **Tier 3 · Blocked.** The `{failure_class}` change is not safe to repair automatically.",
     )
 
 
@@ -610,43 +611,232 @@ def create_audit_entry(
 
 # ==============================================================================
 # Streamlit Web Application UI Renderer
+#
+# Layout follows common HCI guidance:
+#   * Visual hierarchy  - every result opens with ONE decision card.
+#   * Progressive disclosure - details (gates, risk maths, diff, logs) sit in
+#     collapsed expanders; only the SQL change is shown by default.
+#   * Consistency - all three modes render results through _render_result().
+#   * Recognition over recall - plain tier names first, symbols second.
+#   * Redundant coding - colour is always paired with an icon and text.
 # ==============================================================================
+
+TIER_META: Dict[str, Dict[str, str]] = {
+    "TIER_1_AUTO_FIX": {
+        "label": "Auto-fix",
+        "icon": "✅",
+        "level": "success",
+        "short": "Tier 1",
+    },
+    "TIER_2_ASSIST": {
+        "label": "Needs review",
+        "icon": "👀",
+        "level": "warning",
+        "short": "Tier 2",
+    },
+    "TIER_3_FALLBACK": {
+        "label": "Blocked",
+        "icon": "⛔",
+        "level": "error",
+        "short": "Tier 3",
+    },
+}
+
+ACTION_LABELS: Dict[str, str] = {
+    "PR_AUTO_MERGED": "Patch merged to staging",
+    "PR_ASSIST_OPENED": "Pull request opened for review",
+    "ISSUE_ASSIST_REQUESTED": "Issue opened for an engineer",
+    "ISSUE_ESCALATED": "Issue escalated to the data team",
+}
+
+GATE_LABELS = (
+    "All sandbox tests pass",
+    "Repair confidence is high enough",
+    "Repair keeps the query's logic intact",
+)
+
+
+def _tier_meta(tier: str) -> Dict[str, str]:
+    """Return display metadata (label, icon, banner level) for a Decision Tier."""
+    return TIER_META.get(tier, TIER_META["TIER_3_FALLBACK"])
+
+
+def _action_label(action_type: str) -> str:
+    return ACTION_LABELS.get(action_type, action_type or "No action")
+
+
+def _pretty_sql(sql: str) -> str:
+    """Format SQL over several lines for display only; returns the input if it cannot be parsed."""
+    if not sql or "\n" in sql.strip():
+        return sql
+    try:
+        import sqlglot
+
+        return sqlglot.transpile(sql, read="postgres", write="postgres", pretty=True)[0]
+    except Exception:
+        return sql
+
+
+def _render_result(
+    st: Any,
+    res: Dict[str, Any],
+    *,
+    failure_class: str,
+    risk_score: Optional[float] = None,
+    n_downstream: int = 1,
+    show_details: bool = True,
+) -> None:
+    """Render one pipeline result consistently: decision card, 3 metrics, SQL, details."""
+    tier = str(res.get("tier", "TIER_3_FALLBACK"))
+    remediation = res.get("remediation") or {}
+    git_patch = res.get("git_patch") or {}
+    action_type = str(remediation.get("action_type", ""))
+
+    c_ast = float(res.get("c_ast", 0.0))
+    risk = float(res.get("risk_score", 1.0) if risk_score is None else risk_score)
+    passed = int(res.get("tests_passed", 0))
+    total = int(res.get("tests_total", 0))
+    settings = get_settings()
+
+    # 1. Decision card: the answer first.
+    level, message = format_tier_banner(tier, failure_class)
+    getattr(st, level)(f"{message}  \n**Next step:** {_action_label(action_type)}.")
+
+    # 2. Three key numbers, explained on hover rather than in captions.
+    m1, m2, m3 = st.columns(3)
+    m1.metric(
+        "Confidence (C_AST)",
+        f"{c_ast:.2f}",
+        help=(
+            f"How sure the AST repair is (0-1). Must be at least "
+            f"{settings.HARD_GATE_C_AST_FLOOR:.2f} to pass the safety gate."
+        ),
+    )
+    m2.metric(
+        "Risk (R)",
+        f"{risk:.2f}",
+        help=(
+            f"Deployment risk (0-1). Auto-fix below {settings.TIER_1_MAX_RISK:.2f}, "
+            f"review below {settings.TIER_2_MAX_RISK:.2f}, blocked above."
+        ),
+    )
+    m3.metric(
+        "Sandbox tests",
+        f"{passed} / {total}" if total else "—",
+        help="dbt tests run against the patch in an isolated PostgreSQL sandbox. All must pass.",
+    )
+
+    # 3. What changed.
+    patched_sql = _pretty_sql(res.get("patched_sql", ""))
+    broken_sql = _pretty_sql(res.get("broken_sql", ""))
+    if broken_sql:
+        left, right = st.columns(2)
+        with left:
+            st.caption("Before (broken)")
+            st.code(broken_sql, language="sql")
+        with right:
+            st.caption("After (repaired)")
+            st.code(patched_sql or "-- no patch generated", language="sql")
+    elif patched_sql:
+        st.caption("Repaired SQL")
+        st.code(patched_sql, language="sql")
+
+    if not show_details:
+        return
+
+    # 4. Details on demand.
+    with st.expander("Why this decision?"):
+        st.markdown("**Safety gates** (all must pass)")
+        gate_rows = build_hard_gates_table(res, c_ast_floor=settings.HARD_GATE_C_AST_FLOOR)
+        for label, row in zip(GATE_LABELS, gate_rows):
+            mark = "✅ Pass" if row["Gate Status"] == "PASS" else "❌ Fail"
+            st.markdown(
+                f"{mark} · {label} — observed **{row['Observed Value']}** "
+                f"(needs {row['Required Threshold']})"
+            )
+
+        if res.get("hard_gates_passed"):
+            breakdown = explain_risk_breakdown(
+                d_impact=float(res.get("d_impact", 0.0)),
+                c_ast=c_ast,
+                t_compat=float(res.get("t_compat", 1.0)),
+                c_ast_floor=settings.HARD_GATE_C_AST_FLOOR,
+                w_d_impact=settings.RISK_WEIGHT_D_IMPACT,
+                w_u_ast=settings.RISK_WEIGHT_U_AST,
+                w_t_risk=settings.RISK_WEIGHT_T_RISK,
+            )
+            st.markdown("**Risk breakdown**  `R = 0.4·D_impact + 0.4·U_ast + 0.2·T_risk`")
+            parts = [
+                ("Blast radius", "d_impact", f"{n_downstream} downstream model(s)"),
+                ("Uncertainty", "u_ast", "from confidence"),
+                ("Type-cast risk", "t_risk", "from type compatibility"),
+            ]
+            for label, key, hint in parts:
+                value = float(breakdown[key])
+                contrib = float(breakdown["contributions"][key])
+                st.progress(min(1.0, value), text=f"{label}: {value:.2f} ({hint}) → adds {contrib:.2f} to R")
+        else:
+            st.markdown("A safety gate failed, so the risk score is not used: the change is blocked.")
+
+        reasons = res.get("reasons") or []
+        if reasons:
+            st.markdown("**Notes**")
+            for reason in reasons:
+                st.markdown(f"- {reason}")
+
+    if git_patch.get("unified_diff") or remediation:
+        with st.expander("Git diff & pull request"):
+            if git_patch.get("unified_diff"):
+                st.caption(
+                    f"File `{git_patch.get('target_file', '')}` on branch `{git_patch.get('branch_name', '')}`"
+                )
+                st.code(git_patch["unified_diff"], language="diff")
+            if remediation:
+                url = remediation.get("html_url", "")
+                if url:
+                    st.markdown(f"**Dry-run link:** [{url}]({url})")
+                body = remediation.get("body_markdown", "")
+                if body:
+                    st.markdown(body)
+
+    logs = res.get("logs") or []
+    if logs:
+        with st.expander("Sandbox logs"):
+            st.code("\n".join(str(x) for x in logs), language="text")
+
+
+def _log_run(st: Any, **entry: Any) -> None:
+    st.session_state["audit_history"].append(create_audit_entry(**entry))
+
 
 def _render_single_drift_tab(
     st: Any,
     use_mock_sandbox: bool,
     n_downstream: int,
 ) -> None:
-    """Render Tab 1: Single-Drift Repair & Gate Studio."""
-    scenario_names = get_scenario_names()
-    col_sel, col_blast = st.columns([3, 2])
-    with col_sel:
+    """Render the Repair tab: pick a drift scenario, run, read the decision."""
+    with st.container(border=True):
         selected_scenario = st.selectbox(
-            "Schema Drift Scenario (7-Class Taxonomy)",
-            options=scenario_names,
+            "Drift scenario",
+            options=get_scenario_names(),
             index=0,
             key="tab1_scenario_select",
+            help="One example for each of the 7 drift classes.",
         )
-    scenario_cfg = get_scenario_config(selected_scenario)
+        scenario_cfg = get_scenario_config(selected_scenario)
+        st.caption(scenario_cfg["description"])
 
-    with col_blast:
-        st.info(scenario_cfg["description"])
+        with st.expander("Edit model SQL (optional)"):
+            custom_sql = st.text_area(
+                "Model SQL",
+                value=scenario_cfg["broken_sql"],
+                height=150,
+                key=f"sql_editor_{selected_scenario}",
+                label_visibility="collapsed",
+            )
+        run_clicked = st.button("Run repair", type="primary", key="tab1_run_button")
 
-    custom_sql = st.text_area(
-        "Editable Model SQL Input",
-        value=scenario_cfg["broken_sql"],
-        height=150,
-        key=f"sql_editor_{selected_scenario}",
-        help="Modify the SQL query live and click Run to see AST synthesis & rule validation respond.",
-    )
-
-    run_clicked = st.button(
-        "Run DriftOps Repair & Gate",
-        type="primary",
-        key="tab1_run_button",
-    )
-
-    with st.spinner("Running AST synthesis, shadow verification, and risk gates..."):
+    with st.spinner("Repairing, testing in the sandbox and scoring risk..."):
         res = execute_dashboard_pipeline(
             scenario_name=selected_scenario,
             custom_sql=custom_sql,
@@ -656,113 +846,25 @@ def _render_single_drift_tab(
 
     tier = res.get("tier", "TIER_3_FALLBACK")
     failure_class = res.get("failure_class", scenario_cfg["failure_class"])
-    remediation = res.get("remediation") or {}
-    git_patch = res.get("git_patch") or {}
-    action_type = remediation.get("action_type", "N/A")
 
-    # Record in session audit log on explicit button run or first load / scenario change
     last_key = f"{selected_scenario}:{n_downstream}:{use_mock_sandbox}"
     if run_clicked or st.session_state.get("last_tab1_run") != last_key:
         st.session_state["last_tab1_run"] = last_key
-        st.session_state["audit_history"].append(
-            create_audit_entry(
-                source_mode="Studio (Single-Drift)",
-                model_name=scenario_cfg["model_name"],
-                failure_class=failure_class,
-                c_ast=float(res.get("c_ast", 0.0)),
-                risk_score=float(res.get("risk_score", 1.0)),
-                tier=tier,
-                action_type=action_type,
-            )
+        _log_run(
+            st,
+            source_mode="Repair",
+            model_name=scenario_cfg["model_name"],
+            failure_class=failure_class,
+            c_ast=float(res.get("c_ast", 0.0)),
+            risk_score=float(res.get("risk_score", 1.0)),
+            tier=tier,
+            action_type=(res.get("remediation") or {}).get("action_type", "N/A"),
         )
         if run_clicked:
-            st.toast("Single-drift repair & gate completed.", icon="✅")
+            st.toast("Repair finished.", icon="✅")
 
-    # Decision Banner
-    banner_level, banner_msg = format_tier_banner(tier, failure_class)
-    getattr(st, banner_level)(banner_msg)
-
-    # KPI Metrics Row
-    c_ast = float(res.get("c_ast", 0.0))
-    s_name = float(res.get("s_name", 0.0))
-    t_compat = float(res.get("t_compat", 0.0))
-    i_catalog = float(res.get("i_catalog", 0.0))
-    passed = int(res.get("tests_passed", 0))
-    total = int(res.get("tests_total", 0))
-    f_tests = float(res.get("f_tests", 1.0))
-    risk_score = float(res.get("risk_score", 1.0))
-    d_impact = float(res.get("d_impact", 0.0))
-    u_ast = float(res.get("u_ast", 0.0))
-    t_risk = float(res.get("t_risk", 1.0 - t_compat))
-
-    m1, m2, m3, m4 = st.columns(4)
-    with m1:
-        st.metric("C_AST Confidence", f"{c_ast:.2f}")
-        st.caption(f"S_name={s_name:.2f} | T_compat={t_compat:.2f} | I_catalog={i_catalog:.2f}")
-    with m2:
-        st.metric("Sandbox Tests", f"{passed} / {total}")
-        st.caption(f"F_tests Failure Ratio = {f_tests:.2f}")
-    with m3:
-        st.metric("Risk Score (R)", f"{risk_score:.2f}")
-        st.caption(
-            f"D_impact={d_impact:.2f} (n={n_downstream}) | U_ast={u_ast:.2f} | T_risk={t_risk:.2f}"
-        )
-    with m4:
-        st.metric("GitOps Action", action_type)
-        branch_lbl = git_patch.get("branch_name") or "No patch branch (Escalation)"
-        st.caption(f"Branch: `{branch_lbl}`")
-
-    # SQL Side-by-Side Comparison
-    st.subheader("SQL Patch Synthesis & Comparison")
-    sql_left, sql_right = st.columns(2)
-    with sql_left:
-        st.markdown("**Broken Upstream SQL**")
-        st.code(res.get("broken_sql", ""), language="sql")
-    with sql_right:
-        st.markdown("**AST-Synthesized Patched SQL**")
-        st.code(res.get("patched_sql", ""), language="sql")
-
-    with st.expander("Unified Git Diff & GitHub PR/Issue Audit Payload", expanded=(tier != "TIER_1_AUTO_FIX")):
-        if git_patch and git_patch.get("unified_diff"):
-            st.markdown(f"**Target File:** `{git_patch.get('target_file', '')}`  |  **Fix Branch:** `{git_patch.get('branch_name', '')}`")
-            st.code(git_patch["unified_diff"], language="diff")
-        else:
-            st.info("No Git branch or SQL diff generated (automated patching halted at Tier 3).")
-        if remediation:
-            st.markdown(f"**Action URL (Dry-Run):** [{remediation.get('html_url', '')}]({remediation.get('html_url', '')})")
-            st.markdown(remediation.get("body_markdown", ""))
-
-    # Safety Gates Breakdown
-    st.subheader("Safety Gates & Scoring Breakdown")
-    gates_left, gates_right = st.columns([3, 2])
-    with gates_left:
-        st.table(build_hard_gates_table(res))
-    with gates_right:
-        settings = get_settings()
-        st.markdown("**Risk Score Breakdown**")
-        st.markdown(
-            "`R = 0.4·D_impact + 0.4·U_ast + 0.2·T_risk` — "
-            f"Tier 1 if R < {settings.TIER_1_MAX_RISK:.2f}, Tier 2 if R < {settings.TIER_2_MAX_RISK:.2f}, "
-            "Tier 3 otherwise. Hard gates and class overrides are checked first."
-        )
-        if res.get("hard_gates_passed"):
-            breakdown = explain_risk_breakdown(
-                d_impact=d_impact,
-                c_ast=c_ast,
-                t_compat=t_compat,
-                c_ast_floor=settings.HARD_GATE_C_AST_FLOOR,
-                w_d_impact=settings.RISK_WEIGHT_D_IMPACT,
-                w_u_ast=settings.RISK_WEIGHT_U_AST,
-                w_t_risk=settings.RISK_WEIGHT_T_RISK,
-            )
-            st.caption(breakdown["explanation"])
-        else:
-            st.caption("Hard gates failed: R is not used for routing (Tier 3 Fallback).")
-        st.markdown("**Audit Reasons & Sandbox Output**")
-        for r in res.get("reasons") or []:
-            st.markdown(f"- {r}")
-        if res.get("logs"):
-            st.code("\n".join(str(x) for x in res["logs"]), language="text")
+    st.subheader("Result")
+    _render_result(st, res, failure_class=failure_class, n_downstream=n_downstream)
 
 
 def _render_preflight_tab(
@@ -770,73 +872,86 @@ def _render_preflight_tab(
     use_mock_sandbox: bool,
     n_downstream: int,
 ) -> None:
-    """Render Tab 2: Proactive Pre-flight Monitor."""
-    preset_names = get_preflight_preset_names()
-    selected_preset = st.selectbox(
-        "Warehouse Schema Drift Snapshot Preset",
-        options=preset_names,
-        index=0,
-        key="tab2_preflight_preset",
-    )
-    preset_cfg = PREFLIGHT_PRESETS[selected_preset]
-    st.info(preset_cfg["description"])
-
-    col_base, col_live = st.columns(2)
-    with col_base:
-        st.markdown("**Baseline Manifest Schema (Expected Contract)**")
-        st.table(schema_to_display_rows(preset_cfg["baseline"]))
-    with col_live:
-        st.markdown("**Live Upstream PostgreSQL Schema (`information_schema`)**")
-        st.table(schema_to_display_rows(preset_cfg["live"]))
-
-    if st.button("Run Pre-flight Scan", type="primary", key="tab2_scan_button"):
-        scan_result = execute_preflight_scan(
-            preset_name=selected_preset,
-            n_downstream=n_downstream,
-            use_mock_sandbox=use_mock_sandbox,
+    """Render the Pre-flight tab: compare expected vs live schema before dbt runs."""
+    with st.container(border=True):
+        selected_preset = st.selectbox(
+            "Warehouse snapshot",
+            options=get_preflight_preset_names(),
+            index=0,
+            key="tab2_preflight_preset",
         )
+        preset_cfg = PREFLIGHT_PRESETS[selected_preset]
+        st.caption(preset_cfg["description"])
+
+        with st.expander("View expected vs live schema"):
+            col_base, col_live = st.columns(2)
+            with col_base:
+                st.caption("Expected (dbt contract)")
+                st.dataframe(schema_to_display_rows(preset_cfg["baseline"]), hide_index=True)
+            with col_live:
+                st.caption("Live (warehouse)")
+                st.dataframe(schema_to_display_rows(preset_cfg["live"]), hide_index=True)
+
+        scan_clicked = st.button("Scan for drift", type="primary", key="tab2_scan_button")
+
+    if scan_clicked:
+        with st.spinner("Comparing schemas and repairing each drift..."):
+            scan_result = execute_preflight_scan(
+                preset_name=selected_preset,
+                n_downstream=n_downstream,
+                use_mock_sandbox=use_mock_sandbox,
+            )
         st.session_state["last_preflight_result"] = scan_result
         for report in scan_result["reports"]:
             p_res = report.get("pipeline_result") or {}
-            rem = p_res.get("remediation") or {}
-            st.session_state["audit_history"].append(
-                create_audit_entry(
-                    source_mode="Proactive Pre-flight",
-                    model_name=report.get("model_name", "stg_model"),
-                    failure_class=report.get("failure_class", "unknown"),
-                    c_ast=float(p_res.get("c_ast", report.get("confidence", 0.0))),
-                    risk_score=float(report.get("risk_score", 1.0)),
-                    tier=str(report.get("tier", "TIER_3_FALLBACK")),
-                    action_type=str(rem.get("action_type", "N/A")),
-                )
+            _log_run(
+                st,
+                source_mode="Pre-flight",
+                model_name=report.get("model_name", "stg_model"),
+                failure_class=report.get("failure_class", "unknown"),
+                c_ast=float(p_res.get("c_ast", report.get("confidence", 0.0))),
+                risk_score=float(report.get("risk_score", 1.0)),
+                tier=str(report.get("tier", "TIER_3_FALLBACK")),
+                action_type=str((p_res.get("remediation") or {}).get("action_type", "N/A")),
             )
-        st.toast(f"Detected {len(scan_result['reports'])} drift event(s).", icon="🔍")
+        st.toast(f"Found {len(scan_result['reports'])} drift(s).", icon="🔍")
 
     scan_out = st.session_state.get("last_preflight_result")
-    if scan_out and scan_out.get("preset_name") == selected_preset:
-        reports = scan_out["reports"]
-        st.subheader(f"Detected Drift Discrepancies ({len(reports)})")
-        for idx, report in enumerate(reports, 1):
-            p_res = report.get("pipeline_result") or {}
-            tier = report.get("tier", "TIER_3_FALLBACK")
-            f_class = report.get("failure_class", "")
-            rem = p_res.get("remediation") or {}
-            git_patch = p_res.get("git_patch") or {}
+    if not scan_out or scan_out.get("preset_name") != selected_preset:
+        st.info("Choose a snapshot and press **Scan for drift** to check it.")
+        return
 
-            with st.container(border=True):
-                st.markdown(f"#### Drift #{idx}: `{f_class}` on `{report.get('table_name')}` (Model: `{report.get('model_name')}`)")
-                level, msg = format_tier_banner(tier, f_class)
-                getattr(st, level)(msg)
+    reports = scan_out["reports"]
+    if not reports:
+        st.success("No drift found: the live schema matches the contract.")
+        return
 
-                c1, c2, c3, c4 = st.columns(4)
-                c1.metric("C_AST", f"{float(p_res.get('c_ast', 0.0)):.2f}")
-                c2.metric("F_tests", f"{float(p_res.get('f_tests', 0.0)):.2f}")
-                c3.metric("Risk Score (R)", f"{float(report.get('risk_score', 0.0)):.2f}")
-                c4.metric("GitOps Action", rem.get("action_type", "N/A"))
+    counts = {key: 0 for key in TIER_META}
+    for report in reports:
+        key = str(report.get("tier", "TIER_3_FALLBACK"))
+        counts[key] = counts.get(key, 0) + 1
+    summary = ", ".join(
+        f"{counts[key]} {meta['label'].lower()}" for key, meta in TIER_META.items() if counts.get(key)
+    )
+    st.subheader(f"{len(reports)} drift(s) found")
+    st.caption(summary)
 
-                st.code(report.get("patched_sql", ""), language="sql")
-                if git_patch and git_patch.get("unified_diff"):
-                    st.caption(f"Branch: `{git_patch.get('branch_name')}`")
+    for idx, report in enumerate(reports, 1):
+        p_res = dict(report.get("pipeline_result") or {})
+        p_res.setdefault("patched_sql", report.get("patched_sql", ""))
+        p_res.setdefault("tier", report.get("tier", "TIER_3_FALLBACK"))
+        meta = _tier_meta(str(p_res["tier"]))
+        f_class = report.get("failure_class", "")
+        label = f"{meta['icon']} Drift {idx} · {f_class} on {report.get('table_name')} · {meta['label']}"
+        with st.expander(label, expanded=(idx == 1)):
+            _render_result(
+                st,
+                p_res,
+                failure_class=f_class,
+                risk_score=float(report.get("risk_score", p_res.get("risk_score", 1.0))),
+                n_downstream=n_downstream,
+                show_details=False,
+            )
 
 
 def _render_webhook_tab(
@@ -844,178 +959,165 @@ def _render_webhook_tab(
     use_mock_sandbox: bool,
     n_downstream: int,
 ) -> None:
-    """Render Tab 3: Reactive Webhook Simulator."""
-    preset_names = get_webhook_preset_names()
+    """Render the Webhook tab: paste a failed dbt run's error and let DriftOps react."""
     selected_preset = st.selectbox(
-        "dbt / PostgreSQL Runtime Failure Preset",
-        options=preset_names,
+        "Example failure",
+        options=get_webhook_preset_names(),
         index=0,
         key="tab3_webhook_preset",
     )
     preset = WEBHOOK_PRESETS[selected_preset]
 
-    col_m, col_s = st.columns(2)
-    with col_m:
-        model_name = st.text_input("Target dbt Model", value=preset["model_name"], key=f"wh_model_{selected_preset}")
-    with col_s:
-        failed_sql = st.text_input("Failing SQL Query", value=preset["failed_sql"], key=f"wh_sql_{selected_preset}")
-
-    error_msg = st.text_area(
-        "Raw PostgreSQL / dbt Error Log (POST -> /api/v1/webhook/failure)",
-        value=preset["error_message"],
-        height=110,
-        key=f"wh_err_{selected_preset}",
-    )
-
-    if st.button("Dispatch Failure Webhook", type="primary", key="tab3_webhook_button"):
-        resp = execute_webhook_simulation(
-            error_message=error_msg,
-            model_name=model_name,
-            failed_sql=failed_sql,
-            downstream_count=n_downstream,
-            use_mock_sandbox=use_mock_sandbox,
+    with st.form(key=f"wh_form_{selected_preset}", border=True):
+        col_m, col_s = st.columns([1, 2])
+        model_name = col_m.text_input("dbt model", value=preset["model_name"])
+        failed_sql = col_s.text_input("Failing SQL", value=preset["failed_sql"])
+        error_msg = st.text_area(
+            "Error log",
+            value=preset["error_message"],
+            height=110,
+            help="The PostgreSQL / dbt error, as sent to POST /api/v1/webhook/failure.",
         )
+        submitted = st.form_submit_button("Send webhook", type="primary")
+
+    if submitted:
+        with st.spinner("Classifying the error and repairing..."):
+            resp = execute_webhook_simulation(
+                error_message=error_msg,
+                model_name=model_name,
+                failed_sql=failed_sql,
+                downstream_count=n_downstream,
+                use_mock_sandbox=use_mock_sandbox,
+            )
         st.session_state["last_webhook_response"] = resp
         summary = resp.get("decision_summary") or {}
-        rem = summary.get("remediation") or {}
-        st.session_state["audit_history"].append(
-            create_audit_entry(
-                source_mode="Reactive Webhook",
-                model_name=model_name,
-                failure_class=resp.get("detected_class", "unknown_drift"),
-                c_ast=float(summary.get("c_ast", 0.0)),
-                risk_score=float(summary.get("risk_score", 1.0)),
-                tier=str(summary.get("tier", "TIER_3_FALLBACK")),
-                action_type=str(rem.get("action_type", "N/A")),
-            )
+        _log_run(
+            st,
+            source_mode="Webhook",
+            model_name=model_name,
+            failure_class=resp.get("detected_class", "unknown_drift"),
+            c_ast=float(summary.get("c_ast", 0.0)),
+            risk_score=float(summary.get("risk_score", 1.0)),
+            tier=str(summary.get("tier", "TIER_3_FALLBACK")),
+            action_type=str((summary.get("remediation") or {}).get("action_type", "N/A")),
         )
-        st.toast(f"Webhook classified as {resp.get('detected_class')}", icon="⚡")
+        st.toast(f"Classified as {resp.get('detected_class')}.", icon="⚡")
 
     wh_resp = st.session_state.get("last_webhook_response")
-    if wh_resp:
-        summary = wh_resp.get("decision_summary") or {}
-        tier = summary.get("tier", "TIER_3_FALLBACK")
-        detected_class = wh_resp.get("detected_class", "unknown_drift")
-        rem = summary.get("remediation") or {}
-        git_patch = summary.get("git_patch") or {}
+    if not wh_resp:
+        st.info("Pick an example failure (or edit it) and press **Send webhook**.")
+        return
 
-        level, msg = format_tier_banner(tier, detected_class)
-        getattr(st, level)(msg)
+    summary = dict(wh_resp.get("decision_summary") or {})
+    detected_class = wh_resp.get("detected_class", "unknown_drift")
+    st.subheader("Result")
+    st.caption(f"Detected drift class: **{detected_class}**")
+    _render_result(st, summary, failure_class=detected_class, n_downstream=n_downstream)
+    with st.expander("Details extracted from the error"):
+        st.json(wh_resp.get("extracted_payload", {}))
 
-        w1, w2, w3, w4 = st.columns(4)
-        w1.metric("Detected Class", detected_class)
-        w2.metric("C_AST Score", f"{float(summary.get('c_ast', 0.0)):.2f}")
-        w3.metric("Risk Score (R)", f"{float(summary.get('risk_score', 1.0)):.2f}")
-        w4.metric("GitOps Action", rem.get("action_type", "N/A"))
 
-        p_left, p_right = st.columns(2)
-        with p_left:
-            st.markdown("**Extracted Webhook Payload**")
-            st.json(wh_resp.get("extracted_payload", {}))
-        with p_right:
-            st.markdown("**Synthesized Repair SQL**")
-            st.code(summary.get("patched_sql", ""), language="sql")
+def _render_history_tab(st: Any) -> None:
+    """Render the History tab: every run in this browser session."""
+    history = st.session_state.get("audit_history", [])
+    if not history:
+        st.info("No runs yet. Results from the other tabs appear here.")
+        return
 
-        if git_patch and git_patch.get("unified_diff"):
-            with st.expander("Webhook-Triggered Git Diff & PR Payload", expanded=False):
-                st.code(git_patch["unified_diff"], language="diff")
-                if rem:
-                    st.markdown(f"**Target URL (Dry-Run):** `{rem.get('html_url', '')}`")
+    head_left, head_right = st.columns([4, 1])
+    head_left.caption(f"{len(history)} run(s) this session, newest first.")
+    if head_right.button("Clear history", key="clear_audit_log"):
+        st.session_state["audit_history"] = []
+        st.rerun()
+    rows = []
+    for entry in reversed(history):
+        meta = _tier_meta(str(entry.get("Tier", "")))
+        rows.append({
+            "Time": entry.get("Timestamp"),
+            "Source": entry.get("Source Mode"),
+            "Model": entry.get("Model"),
+            "Drift class": entry.get("Drift Class"),
+            "Decision": f"{meta['icon']} {meta['short']} · {meta['label']}",
+            "Confidence": entry.get("C_AST"),
+            "Risk": entry.get("Risk Score (R)"),
+            "Action": _action_label(str(entry.get("GitOps Action", ""))),
+        })
+    st.dataframe(
+        rows,
+        width="stretch",
+        hide_index=True,
+        column_config={
+            "Confidence": st.column_config.NumberColumn(format="%.2f"),
+            "Risk": st.column_config.NumberColumn(format="%.2f"),
+        },
+    )
 
 
 def render_dashboard() -> None:
-    """Render the interactive multi-tab DriftOps Streamlit dashboard."""
+    """Render the DriftOps Streamlit dashboard."""
     import streamlit as st
 
     st.set_page_config(
-        page_title="DriftOps | Autonomous Schema Drift Gate",
+        page_title="DriftOps",
         page_icon="🛡️",
         layout="wide",
     )
-
     st.session_state.setdefault("audit_history", [])
 
     st.markdown(
         """
         <style>
-        .block-container { padding-top: 1.4rem; padding-bottom: 2rem; }
+        .block-container { padding-top: 2rem; max-width: 1200px; }
         div[data-testid="stMetric"] {
-            background-color: rgba(148, 163, 184, 0.08);
-            border: 1px solid rgba(148, 163, 184, 0.22);
-            border-radius: 10px;
-            padding: 12px 16px;
+            border: 1px solid rgba(148, 163, 184, 0.3);
+            border-radius: 8px;
+            padding: 10px 14px;
         }
         </style>
         """,
         unsafe_allow_html=True,
     )
 
-    # Sidebar Global Controls
     with st.sidebar:
-        st.markdown("## 🛡️ DriftOps")
-        st.caption("**Project ID:** `F26-176-DriftOps`  |  Autonomous Schema Drift Gate")
-        st.divider()
-
-        exec_mode = st.radio(
-            "Sandbox Execution Mode",
-            options=["Simulated Sandbox (Fast Demo)", "Live Docker Sandbox"],
-            index=0,
-            help="Simulated mode runs deterministic tests offline. Live Docker provisions a PostgreSQL 15 container.",
+        st.header("Settings")
+        live_docker = st.toggle(
+            "Use live Docker sandbox",
+            value=False,
+            help="Off: fast simulated tests. On: starts a real PostgreSQL 15 container (slower, needs Docker).",
         )
-        use_mock_sandbox = exec_mode == "Simulated Sandbox (Fast Demo)"
-
+        use_mock_sandbox = not live_docker
         n_downstream = st.slider(
-            "Downstream Blast Radius (`n_downstream`)",
+            "Downstream models affected",
             min_value=1,
             max_value=10,
             value=1,
-            help=(
-                "Controls the logarithmic blast radius "
-                "D_impact = min(1, log2(1 + n_downstream) / log2(1 + N_SAT)), N_SAT = 10, across all tabs."
-            ),
+            help="How many dbt models depend on the changed one. More models means a bigger blast radius and higher risk.",
         )
+        st.caption("These settings apply to every tab.")
 
-        st.divider()
-        st.markdown("**System Architecture:**")
-        st.caption("1. Dual-Mode Detector (`preflight` + `webhook`)")
-        st.caption("2. AST Synthesizer (`sqlglot` + `C_AST`)")
-        st.caption("3. Ephemeral Sandbox (`PostgreSQL 15` + `dbt`)")
-        st.caption("4. Risk Gate & GitOps (`Tier 1 / 2 / 3`)")
+        with st.expander("About DriftOps"):
+            st.markdown(
+                "1. **Detect:** pre-flight schema diff or a failure webhook\n"
+                "2. **Repair:** AST rewrite with sqlglot\n"
+                "3. **Verify:** dbt tests in a PostgreSQL sandbox\n"
+                "4. **Decide:** safety gates, risk score, tier\n\n"
+                "Project F26-176"
+            )
 
-    st.title("🛡️ DriftOps — Autonomous Schema Drift Repair & Verification Gate")
+    st.title("🛡️ DriftOps")
+    st.caption("Detects schema drift, repairs the dbt SQL, tests it safely, and decides whether to ship it.")
 
-    tab1, tab2, tab3 = st.tabs([
-        "🔧 Single-Drift Repair & Gate Studio",
-        "🔍 Proactive Pre-flight Monitor",
-        "⚡ Reactive Webhook Simulator",
-    ])
-
-    with tab1:
+    tab_repair, tab_preflight, tab_webhook, tab_history = st.tabs(
+        ["Repair", "Pre-flight scan", "Webhook", "History"]
+    )
+    with tab_repair:
         _render_single_drift_tab(st, use_mock_sandbox=use_mock_sandbox, n_downstream=n_downstream)
-
-    with tab2:
+    with tab_preflight:
         _render_preflight_tab(st, use_mock_sandbox=use_mock_sandbox, n_downstream=n_downstream)
-
-    with tab3:
+    with tab_webhook:
         _render_webhook_tab(st, use_mock_sandbox=use_mock_sandbox, n_downstream=n_downstream)
-
-    # --------------------------------------------------------------------------
-    # Live Session Audit Log
-    # --------------------------------------------------------------------------
-    st.divider()
-    log_col1, log_col2 = st.columns([5, 1])
-    with log_col1:
-        st.subheader("📋 Session Audit Log")
-    with log_col2:
-        if st.button("Clear Session Log", key="clear_audit_log"):
-            st.session_state["audit_history"] = []
-            st.rerun()
-
-    history = st.session_state.get("audit_history", [])
-    if history:
-        st.dataframe(list(reversed(history)), use_container_width=True, hide_index=True)
-    else:
-        st.info("No repair runs recorded in this session yet.")
+    with tab_history:
+        _render_history_tab(st)
 
 
 if __name__ == "__main__":

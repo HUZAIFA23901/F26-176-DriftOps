@@ -175,8 +175,32 @@ def test_streamlit_multi_tab_app_renders_cleanly():
 
     assert len(at.exception) == 0
     assert any("DriftOps" in t.value for t in at.title)
-    assert len(at.tabs) == 3
-    assert len(at.metric) == 4
+    assert [t.label for t in at.tabs] == ["Repair", "Pre-flight scan", "Webhook", "History"]
+    # One result is shown on first load: three key numbers, details collapsed.
+    assert [m.label for m in at.metric] == ["Confidence (C_AST)", "Risk (R)", "Sandbox tests"]
+    assert all(not e.proto.expanded for e in at.expander)
+    # The first-load run is recorded in the History tab.
+    assert len(at.session_state["audit_history"]) == 1
     # Default scenario (Class 1, customer_phone -> contact_number, N=1) is Tier 2 -> warning banner
     assert len(at.success) == 0
     assert len(at.warning) == 1
+
+
+def test_streamlit_preflight_and_webhook_interactions_render():
+    """Scan and webhook buttons render their results without exceptions and log to History."""
+    from streamlit.testing.v1 import AppTest
+
+    app_path = Path(__file__).resolve().parent.parent / "dashboard" / "app.py"
+    at = AppTest.from_file(str(app_path), default_timeout=30)
+    at.run()
+
+    at.button(key="tab2_scan_button").click().run()
+    assert len(at.exception) == 0
+    assert any("drift(s) found" in s.value for s in at.subheader)
+    after_scan = len(at.session_state["audit_history"])
+    assert after_scan > 1
+
+    next(b for b in at.button if b.label == "Send webhook").click().run()
+    assert len(at.exception) == 0
+    assert len(at.session_state["audit_history"]) == after_scan + 1
+    assert any("Detected drift class" in c.value for c in at.caption)
