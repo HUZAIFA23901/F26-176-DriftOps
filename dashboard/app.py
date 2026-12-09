@@ -18,6 +18,7 @@ Module: dashboard/app.py
 
 from datetime import datetime
 from pathlib import Path
+import re
 import sys
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -278,6 +279,160 @@ SCENARIOS: Dict[str, Dict[str, Any]] = {
 }
 
 
+
+# ------------------------------------------------------------------------------
+# Additional Class 1-5 cases across the orders, products and payments tables.
+# Merged into SCENARIOS below, grouped by class (original case first).
+# ------------------------------------------------------------------------------
+
+def _mock_pass(model_name: str, total: int, note: str) -> Dict[str, Any]:
+    """Simulated sandbox result: every dbt test on the model passes."""
+    return {
+        "f_tests": 0.0,
+        "total": total,
+        "passed": total,
+        "failed": 0,
+        "port": 5433,
+        "logs": [f"PASS: {total} of {total} dbt tests on {model_name} succeeded. {note}"],
+    }
+
+
+def _scenario(
+    class_id: str,
+    failure_class: str,
+    model_name: str,
+    broken_sql: str,
+    payload: Dict[str, Any],
+    description: str,
+    note: str,
+    old_column: Optional[str] = None,
+    new_column: Optional[str] = None,
+    source_type: str = "VARCHAR",
+    target_type: str = "VARCHAR",
+    tests_total: int = 2,
+) -> Dict[str, Any]:
+    return {
+        "class_id": class_id,
+        "failure_class": failure_class,
+        "model_name": model_name,
+        "old_column": old_column,
+        "new_column": new_column,
+        "source_type": source_type,
+        "target_type": target_type,
+        "broken_sql": broken_sql,
+        "payload": payload,
+        "mock_sandbox_result": _mock_pass(model_name, tests_total, note),
+        "description": description,
+    }
+
+
+EXTRA_SCENARIOS: Dict[str, Dict[str, Any]] = {
+    # ---------------- Class 1: Column Rename ----------------
+    "Class 1: Column Rename (order_total -> order_total_amount)": _scenario(
+        "Class 1", "column_rename", "stg_orders",
+        "SELECT\n    order_id,\n    customer_id,\n    order_date,\n    order_total\nFROM raw.raw_orders",
+        {"old_col": "order_total", "new_col": "order_total_amount"},
+        "Orders table renamed 'order_total' to 'order_total_amount'. The names are very close, so confidence is high.",
+        "order_total_amount AS order_total keeps the model's output unchanged.",
+        old_column="order_total", new_column="order_total_amount",
+        source_type="NUMERIC", target_type="NUMERIC",
+    ),
+    "Class 1: Column Rename (product_name -> title)": _scenario(
+        "Class 1", "column_rename", "stg_products",
+        "SELECT\n    product_id,\n    product_name,\n    category,\n    unit_price\nFROM raw.raw_products",
+        {"old_col": "product_name", "new_col": "title"},
+        "Products table renamed 'product_name' to 'title'. The names share almost nothing, so confidence falls below the safety floor and the change is blocked.",
+        "title AS product_name compiles, but the rename guess is too weak to trust.",
+        old_column="product_name", new_column="title",
+    ),
+    # ---------------- Class 2: Type Shift ----------------
+    "Class 2C: Type Shift — Upstream TIMESTAMPTZ -> TIMESTAMP (lossless restore)": _scenario(
+        "Class 2C", "type_shift", "stg_payments",
+        "SELECT\n    payment_id,\n    order_id,\n    amount,\n    paid_at\nFROM raw.raw_payments",
+        {"column_name": "paid_at", "baseline_type": "TIMESTAMPTZ", "live_type": "TIMESTAMP"},
+        "Payments 'paid_at' lost its time zone upstream (TIMESTAMPTZ -> TIMESTAMP). Casting back to TIMESTAMPTZ is lossless.",
+        "CAST(paid_at AS TIMESTAMPTZ) restores the contract.",
+        source_type="TIMESTAMPTZ", target_type="TIMESTAMP",
+    ),
+    "Class 2D: Type Shift — Upstream INTEGER -> VARCHAR (restore needs review)": _scenario(
+        "Class 2D", "type_shift", "stg_products",
+        "SELECT\n    product_id,\n    sku,\n    stock_qty\nFROM raw.raw_products",
+        {"column_name": "stock_qty", "baseline_type": "INTEGER", "live_type": "VARCHAR"},
+        "Products 'stock_qty' now arrives as text (INTEGER -> VARCHAR). Casting text back to INTEGER can fail on bad values, so a person should review it.",
+        "CAST(stock_qty AS INT) restores the INTEGER contract on today's data.",
+        source_type="INTEGER", target_type="VARCHAR",
+    ),
+    # ---------------- Class 3: Column Drop / Add ----------------
+    "Class 3: Dropped Column (orders.legacy_notes)": _scenario(
+        "Class 3", "column_drop_add", "stg_orders",
+        "SELECT\n    order_id,\n    status,\n    quantity,\n    legacy_notes\nFROM raw.raw_orders",
+        {"dropped_columns": ["legacy_notes"], "added_columns": []},
+        "Orders table dropped 'legacy_notes'. A NULL placeholder keeps the model's columns stable; dropping data always needs review.",
+        "NULL AS legacy_notes keeps the downstream column list intact.",
+    ),
+    "Class 3: Added Column (products.weight_grams)": _scenario(
+        "Class 3", "column_drop_add", "stg_products",
+        "SELECT\n    product_id,\n    product_name,\n    unit_price\nFROM raw.raw_products",
+        {"dropped_columns": [], "added_columns": ["weight_grams"]},
+        "Products table gained a new 'weight_grams' column. Adding it changes no existing column, but every Class 3 change goes to a person for review.",
+        "weight_grams appended to the SELECT list.",
+    ),
+    # ---------------- Class 4: Nullability ----------------
+    "Class 4: Nullability Loosened (payments.payment_method, no default)": _scenario(
+        "Class 4", "nullability", "stg_payments",
+        "SELECT\n    payment_id,\n    order_id,\n    payment_method,\n    amount\nFROM raw.raw_payments",
+        {"column_name": "payment_method"},
+        "Payments 'payment_method' can now be NULL. No safe default exists, so DriftOps opens an issue for an engineer instead of guessing.",
+        "Sandbox skipped: no automated patch for nullability without a default.",
+    ),
+    "Class 4: Nullability Loosened (orders.status, engineer default 'UNKNOWN')": _scenario(
+        "Class 4", "nullability", "stg_orders",
+        "SELECT\n    order_id,\n    customer_id,\n    status\nFROM raw.raw_orders",
+        {"column_name": "status", "default_value": "'UNKNOWN'"},
+        "Orders 'status' can now be NULL and an engineer has chosen 'UNKNOWN' as the default, so DriftOps writes the COALESCE patch and sends it for review.",
+        "COALESCE(status, 'UNKNOWN') keeps the column non-null.",
+    ),
+    # ---------------- Class 5: Table Rename ----------------
+    "Class 5: Table Rename (raw.raw_orders -> raw.orders_v2)": _scenario(
+        "Class 5", "model_rename", "stg_orders",
+        "SELECT\n    order_id,\n    customer_id,\n    order_total\nFROM raw.raw_orders",
+        {"old_model_name": "raw.raw_orders", "new_model_name": "raw.orders_v2",
+         "old_table_name": "raw_orders", "new_table_name": "orders_v2"},
+        "Orders source table renamed to raw.orders_v2. Only the FROM target changes.",
+        "FROM raw.orders_v2 resolves cleanly.",
+    ),
+    "Class 5: Table Rename (raw.raw_payments -> raw.payment_transactions)": _scenario(
+        "Class 5", "model_rename", "stg_payments",
+        "SELECT\n    payment_id,\n    order_id,\n    amount\nFROM raw.raw_payments",
+        {"old_model_name": "raw.raw_payments", "new_model_name": "raw.payment_transactions",
+         "old_table_name": "raw_payments", "new_table_name": "payment_transactions"},
+        "Payments source table renamed to raw.payment_transactions. Only the FROM target changes; the columns are the same.",
+        "FROM raw.payment_transactions resolves cleanly.",
+    ),
+}
+
+
+def _class_number(cfg: Dict[str, Any]) -> int:
+    match = re.search(r"\d", cfg.get("class_id", ""))
+    return int(match.group()) if match else 99
+
+
+# Group by class number; within a class the original case stays first.
+SCENARIOS = dict(
+    sorted({**SCENARIOS, **EXTRA_SCENARIOS}.items(), key=lambda item: _class_number(item[1]))
+)
+
+CLASS_LABELS: Dict[int, str] = {
+    1: "Class 1 · Column rename",
+    2: "Class 2 · Type shift",
+    3: "Class 3 · Column dropped / added",
+    4: "Class 4 · Nullability change",
+    5: "Class 5 · Table rename",
+    6: "Class 6 · Business logic change",
+    7: "Class 7 · Duplicate rows (grain)",
+}
+
+
 # ==============================================================================
 # Pre-Loaded Proactive Pre-Flight Manifest Presets (Tab 2)
 # ==============================================================================
@@ -360,6 +515,34 @@ PREFLIGHT_PRESETS: Dict[str, Dict[str, Any]] = {
             "stg_customers": "SELECT id, email, status FROM raw.customers_v1"
         },
     },
+    "Product Catalogue: Column Rename + Type Shift (raw.raw_products)": {
+        "description": "Class 1 rename (product_name -> product_name_full) and Class 2 type shift (stock_qty: integer -> varchar) on the products table.",
+        "baseline": {
+            "raw.raw_products": TableSchema(
+                table_name="raw.raw_products",
+                columns={
+                    "product_id": ColumnSchema("product_id", "integer", is_nullable=False),
+                    "product_name": ColumnSchema("product_name", "varchar", is_nullable=False),
+                    "unit_price": ColumnSchema("unit_price", "numeric", is_nullable=False),
+                    "stock_qty": ColumnSchema("stock_qty", "integer", is_nullable=False),
+                },
+            )
+        },
+        "live": {
+            "raw.raw_products": TableSchema(
+                table_name="raw.raw_products",
+                columns={
+                    "product_id": ColumnSchema("product_id", "integer", is_nullable=False),
+                    "product_name_full": ColumnSchema("product_name_full", "varchar", is_nullable=False),
+                    "unit_price": ColumnSchema("unit_price", "numeric", is_nullable=False),
+                    "stock_qty": ColumnSchema("stock_qty", "varchar", is_nullable=False),
+                },
+            )
+        },
+        "model_sql_map": {
+            "stg_products": "SELECT product_id, product_name, unit_price, stock_qty FROM raw.raw_products"
+        },
+    },
 }
 
 
@@ -391,6 +574,24 @@ WEBHOOK_PRESETS: Dict[str, Dict[str, Any]] = {
         "failed_sql": "SELECT order_id, customer_id FROM raw.raw_orders",
         "error_message": 'ERROR: duplicate key value violates unique constraint "orders_pkey"',
     },
+    "Class 1: Qualified Rename HINT (orders.order_total)": {
+        "model_name": "stg_orders",
+        "failed_sql": "SELECT order_id, order_total FROM raw.raw_orders",
+        "error_message": (
+            'ERROR: column "order_total" does not exist\n'
+            'HINT:  Perhaps you meant to reference the column "raw_orders.order_total_amount".'
+        ),
+    },
+    "Class 4: NOT NULL Violation (payments.payment_method)": {
+        "model_name": "stg_payments",
+        "failed_sql": "SELECT payment_id, payment_method, amount FROM raw.raw_payments",
+        "error_message": 'ERROR: null value in column "payment_method" of relation "stg_payments" violates not-null constraint',
+    },
+    "Class 5: Missing Source Table (raw.raw_payments, no replacement)": {
+        "model_name": "stg_payments",
+        "failed_sql": "SELECT payment_id, order_id, amount FROM raw.raw_payments",
+        "error_message": 'ERROR: relation "raw.raw_payments" does not exist',
+    },
 }
 
 
@@ -401,6 +602,19 @@ WEBHOOK_PRESETS: Dict[str, Dict[str, Any]] = {
 def get_scenario_names() -> List[str]:
     """Return ordered list of all pre-configured DriftOps demo scenarios."""
     return list(SCENARIOS.keys())
+
+
+def get_scenario_classes() -> List[str]:
+    """Return the drift-class labels that have at least one scenario, in class order."""
+    numbers = sorted({_class_number(cfg) for cfg in SCENARIOS.values()})
+    return [CLASS_LABELS.get(n, f"Class {n}") for n in numbers]
+
+
+def get_scenarios_for_class(class_label: str) -> List[str]:
+    """Return scenario names belonging to a class label from get_scenario_classes()."""
+    match = re.search(r"\d", class_label)
+    number = int(match.group()) if match else -1
+    return [name for name, cfg in SCENARIOS.items() if _class_number(cfg) == number]
 
 
 def get_scenario_config(scenario_name: str) -> Dict[str, Any]:
@@ -816,12 +1030,21 @@ def _render_single_drift_tab(
 ) -> None:
     """Render the Repair tab: pick a drift scenario, run, read the decision."""
     with st.container(border=True):
-        selected_scenario = st.selectbox(
-            "Drift scenario",
-            options=get_scenario_names(),
+        col_class, col_case = st.columns([2, 3])
+        selected_class = col_class.selectbox(
+            "Drift class",
+            options=get_scenario_classes(),
             index=0,
-            key="tab1_scenario_select",
-            help="One example for each of the 7 drift classes.",
+            key="tab1_class_select",
+            help="The 7 kinds of schema drift DriftOps recognises.",
+        )
+        class_cases = get_scenarios_for_class(selected_class)
+        selected_scenario = col_case.selectbox(
+            f"Case ({len(class_cases)} available)",
+            options=class_cases,
+            index=0,
+            key=f"tab1_scenario_select_{selected_class}",
+            format_func=lambda name: name.split(": ", 1)[-1],
         )
         scenario_cfg = get_scenario_config(selected_scenario)
         st.caption(scenario_cfg["description"])

@@ -178,3 +178,41 @@ def test_e2e_cli_runlog_formatting():
     assert "0.18 (D_impact=0.29, U_ast=0.15, T_risk=0.00)" in log_output
     assert "[8] SYSTEM DECISION" in log_output
     assert "TIER 1 (AUTO-FIX)" in log_output
+
+
+@pytest.mark.skipif(not is_docker_available(), reason="Docker daemon is not reachable")
+def test_e2e_live_rename_on_orders_table():
+    """Live sandbox renames the column on raw.raw_orders (not raw_customers) and dbt tests stg_orders."""
+    result = run_drift_repair_pipeline(
+        broken_sql="SELECT order_id, customer_id, order_date, order_total FROM raw.raw_orders",
+        old_column="order_total",
+        new_column="order_total_amount",
+        model_name="stg_orders",
+        n_downstream=1,
+        failure_class="column_rename",
+        source_type="NUMERIC",
+        target_type="NUMERIC",
+    )
+
+    assert "order_total_amount AS order_total" in result["patched_sql"]
+    assert any("Simulated upstream drift" in line and "raw_orders" in line for line in result["logs"])
+    assert result["tests_total"] >= 2
+    assert result["f_tests"] == 0.0
+    assert result["tier"] == "TIER_1_AUTO_FIX"
+
+
+@pytest.mark.skipif(not is_docker_available(), reason="Docker daemon is not reachable")
+def test_e2e_live_type_shift_on_payments_table():
+    """Live sandbox turns paid_at into TIMESTAMP; the TIMESTAMPTZ cast restores the contract."""
+    result = run_drift_repair_pipeline(
+        broken_sql="SELECT payment_id, order_id, amount, paid_at FROM raw.raw_payments",
+        model_name="stg_payments",
+        n_downstream=1,
+        failure_class="type_shift",
+        payload={"column_name": "paid_at", "baseline_type": "TIMESTAMPTZ", "live_type": "TIMESTAMP"},
+    )
+
+    assert "CAST(paid_at AS TIMESTAMPTZ)" in result["patched_sql"]
+    assert any("Simulated upstream drift" in line and "TIMESTAMP" in line for line in result["logs"])
+    assert result["f_tests"] == 0.0
+    assert result["tier"] == "TIER_1_AUTO_FIX"

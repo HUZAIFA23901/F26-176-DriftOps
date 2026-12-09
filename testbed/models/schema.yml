@@ -1,5 +1,8 @@
 version: 2
 
+# Tests are kept per model (no cross-model relationships tests) because the
+# shadow sandbox deploys and tests one candidate model at a time.
+
 models:
   - name: stg_customers
     description: "Staged raw customer entities with standardized schema contracts"
@@ -21,4 +24,28 @@ models:
           - not_null
       - name: customer_phone
         tests:
+          - not_null
+
+  - name: stg_orders
+    description: "Staged customer orders (one row per order)"
+    columns:
+      - name: order_id
+        tests:
+          - unique
+          - not_null
+
+  - name: stg_products
+    description: "Staged product catalogue (one row per product)"
+    columns:
+      - name: product_id
+        tests:
+          - unique
+          - not_null
+
+  - name: stg_payments
+    description: "Staged order payments (one row per payment)"
+    columns:
+      - name: payment_id
+        tests:
+          - unique
           - not_null

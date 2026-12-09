@@ -33,7 +33,7 @@ def test_dashboard_imports_and_scenario_coverage():
     """Verify dashboard module imports cleanly and covers all 7 taxonomy classes."""
     assert hasattr(dashboard_app, "render_dashboard")
     names = get_scenario_names()
-    assert len(names) == 8
+    assert len(names) == 18  # 3 cases each for Classes 1, 3, 4, 5; 4 for Class 2; 1 each for 6, 7
 
     failure_classes = {SCENARIOS[n]["failure_class"] for n in names}
     expected_classes = {
@@ -60,7 +60,19 @@ def test_execute_dashboard_pipeline_across_all_scenarios():
         "Class 5: Model/Table Identifier Rename (raw.raw_customers -> raw.customers_v2)": ("TIER_1_AUTO_FIX", "PR_AUTO_MERGED"),
         "Class 6: Semantic / Business Logic Shift (WHERE filter altered)": ("TIER_3_FALLBACK", "ISSUE_ESCALATED"),
         "Class 7: Grain & PK Uniqueness Violation (F_tests > 0)": ("TIER_3_FALLBACK", "ISSUE_ESCALATED"),
+        # Extra Class 1-5 cases on the orders, products and payments tables
+        "Class 1: Column Rename (order_total -> order_total_amount)": ("TIER_1_AUTO_FIX", "PR_AUTO_MERGED"),
+        "Class 1: Column Rename (product_name -> title)": ("TIER_3_FALLBACK", "ISSUE_ESCALATED"),
+        "Class 2C: Type Shift — Upstream TIMESTAMPTZ -> TIMESTAMP (lossless restore)": ("TIER_1_AUTO_FIX", "PR_AUTO_MERGED"),
+        "Class 2D: Type Shift — Upstream INTEGER -> VARCHAR (restore needs review)": ("TIER_2_ASSIST", "PR_ASSIST_OPENED"),
+        "Class 3: Dropped Column (orders.legacy_notes)": ("TIER_2_ASSIST", "PR_ASSIST_OPENED"),
+        "Class 3: Added Column (products.weight_grams)": ("TIER_2_ASSIST", "PR_ASSIST_OPENED"),
+        "Class 4: Nullability Loosened (payments.payment_method, no default)": ("TIER_2_ASSIST", "ISSUE_ASSIST_REQUESTED"),
+        "Class 4: Nullability Loosened (orders.status, engineer default 'UNKNOWN')": ("TIER_2_ASSIST", "PR_ASSIST_OPENED"),
+        "Class 5: Table Rename (raw.raw_orders -> raw.orders_v2)": ("TIER_1_AUTO_FIX", "PR_AUTO_MERGED"),
+        "Class 5: Table Rename (raw.raw_payments -> raw.payment_transactions)": ("TIER_1_AUTO_FIX", "PR_AUTO_MERGED"),
     }
+    assert set(expected_tiers) == set(get_scenario_names())
 
     for name, (exp_tier, exp_action) in expected_tiers.items():
         res = execute_dashboard_pipeline(
@@ -204,3 +216,40 @@ def test_streamlit_preflight_and_webhook_interactions_render():
     assert len(at.exception) == 0
     assert len(at.session_state["audit_history"]) == after_scan + 1
     assert any("Detected drift class" in c.value for c in at.caption)
+
+
+def test_scenarios_grouped_by_class_and_cover_all_tables():
+    """The class picker lists all 7 classes in order; every scenario belongs to one class."""
+    from dashboard.app import get_scenario_classes, get_scenarios_for_class
+
+    classes = get_scenario_classes()
+    assert [c.split(" ")[1] for c in classes] == ["1", "2", "3", "4", "5", "6", "7"]
+    grouped = [name for c in classes for name in get_scenarios_for_class(c)]
+    assert grouped == get_scenario_names()
+    for label in classes[:5]:
+        assert len(get_scenarios_for_class(label)) >= 3
+    # The original Class 1 case stays the default (first) selection
+    assert get_scenarios_for_class(classes[0])[0].startswith("Class 1: Column Rename (customer_phone")
+
+    tables = {SCENARIOS[n]["broken_sql"].rsplit("FROM ", 1)[-1].split()[0] for n in get_scenario_names()}
+    assert {"raw.raw_customers", "raw.raw_orders", "raw.raw_products", "raw.raw_payments"} <= tables
+
+
+def test_new_table_webhook_and_preflight_presets():
+    """Presets on the new tables route to the expected tiers."""
+    from dashboard.app import WEBHOOK_PRESETS
+
+    expected = {
+        "Class 1: Qualified Rename HINT (orders.order_total)": ("column_rename", "TIER_1_AUTO_FIX"),
+        "Class 4: NOT NULL Violation (payments.payment_method)": ("nullability", "TIER_2_ASSIST"),
+        "Class 5: Missing Source Table (raw.raw_payments, no replacement)": ("model_rename", "TIER_3_FALLBACK"),
+    }
+    for name, (cls, tier) in expected.items():
+        p = WEBHOOK_PRESETS[name]
+        resp = execute_webhook_simulation(p["error_message"], p["model_name"], p["failed_sql"], 1, True)
+        assert resp["detected_class"] == cls, name
+        assert resp["decision_summary"]["tier"] == tier, name
+
+    scan = execute_preflight_scan("Product Catalogue: Column Rename + Type Shift (raw.raw_products)", 1, True)
+    tiers = {r["failure_class"]: r["tier"] for r in scan["reports"]}
+    assert tiers == {"column_rename": "TIER_1_AUTO_FIX", "type_shift": "TIER_2_ASSIST"}

@@ -369,3 +369,31 @@ def test_synthesize_multi_class_compound_pipeline():
     assert "contact_phone AS phone" in final_sql
     assert "CAST(amount AS BIGINT) AS amount" in final_sql
     assert "COALESCE(id, 0) AS id" in final_sql
+
+
+def test_class5_missing_relation_without_replacement_is_blocked():
+    """A missing table with no known replacement must not be auto-fixed (no 'FROM raw.""' patch)."""
+    from src.orchestrator.runner import run_drift_repair_pipeline
+
+    broken = "SELECT payment_id, order_id, amount FROM raw.raw_payments"
+    res = run_drift_repair_pipeline(
+        broken_sql=broken,
+        model_name="stg_payments",
+        failure_class="model_rename",
+        payload={"old_model_name": "raw.raw_payments", "new_model_name": ""},
+        mock_sandbox_result={"f_tests": 0.0, "total": 2, "passed": 2, "failed": 0},
+    )
+    assert res["patched_sql"] == broken
+    assert res["c_ast"] == 0.0
+    assert res["tier"] == "TIER_3_FALLBACK"
+    assert any("no replacement relation is known" in r for r in res["reasons"])
+
+
+def test_source_table_extraction_for_drift_simulation():
+    """The live sandbox applies drift to the table the model actually reads from."""
+    from src.orchestrator.runner import _source_table
+
+    assert _source_table("SELECT order_id FROM raw.raw_orders") == ["raw", "raw_orders"]
+    assert _source_table("SELECT p.sku FROM raw.raw_products AS p WHERE p.stock_qty > 0") == ["raw", "raw_products"]
+    assert _source_table("SELECT 1 FROM payments") == ["payments"]
+    assert _source_table("not sql at all ((") is None

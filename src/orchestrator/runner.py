@@ -13,9 +13,13 @@ Module: src/orchestrator/runner.py
 """
 
 import os
+import re
 from typing import Any, Dict, List, Optional
 
 import psycopg2
+from psycopg2 import sql as pg_sql
+import sqlglot
+from sqlglot import exp
 
 from src.compiler.ast_parser import repair_column_rename
 from src.compiler.synthesizer import synthesize_repair_patch
@@ -37,6 +41,99 @@ from src.gate.risk_calculator import calculate_d_impact
 from src.config import get_settings
 from src.detector.preflight import detect_schema_drift, TableSchema, DriftEvent
 from src.remediation import apply_sql_patch_to_branch, execute_github_remediation
+
+
+_SAFE_TYPE = re.compile(r"^[A-Za-z][A-Za-z ]*(\(\d+(\s*,\s*\d+)?\))?$")
+
+
+def _source_table(sql_text: str, dialect: str = "postgres") -> Optional[List[str]]:
+    """Return [schema, table] (or [table]) of the first table a query reads from."""
+    try:
+        table = sqlglot.parse_one(sql_text, read=dialect).find(exp.Table)
+    except Exception:
+        return None
+    if table is None or not table.name:
+        return None
+    return [table.db, table.name] if table.db else [table.name]
+
+
+def _qualified(parts: List[str]) -> Any:
+    return pg_sql.SQL(".").join(pg_sql.Identifier(p) for p in parts)
+
+
+def _simulate_upstream_drift(
+    cur: Any,
+    failure_class: str,
+    broken_sql: str,
+    payload: Dict[str, Any],
+    old_column: str,
+    new_column: str,
+    live_type: str,
+    dialect: str = "postgres",
+) -> List[str]:
+    """Apply the drift under test to the freshly seeded shadow warehouse (best effort).
+
+    The sandbox is seeded with the baseline schema (testbed/init.sql); this
+    changes the table the model reads from so the candidate patch is tested
+    against the drifted schema. Identifiers are quoted with psycopg2.sql and
+    types are checked against a strict pattern, because they can come from a
+    webhook payload. Each statement runs in its own savepoint so one failure
+    does not abort the transaction.
+
+    Returns:
+        Log lines describing what was applied or skipped.
+    """
+    norm = (failure_class or "").strip().lower()
+    table = _source_table(broken_sql, dialect)
+    statements: List[Any] = []
+
+    if norm in ("column_rename", "class1_rename", "class_1", "rename"):
+        if table and old_column and new_column and old_column.lower() != new_column.lower():
+            statements.append(pg_sql.SQL("ALTER TABLE {} RENAME COLUMN {} TO {}").format(
+                _qualified(table), pg_sql.Identifier(old_column), pg_sql.Identifier(new_column)))
+    elif norm in ("type_shift", "class2_type_shift", "type_narrowing", "type_widening"):
+        col = payload.get("column_name") or payload.get("column") or ""
+        if table and col and live_type and _SAFE_TYPE.match(live_type):
+            statements.append(pg_sql.SQL("ALTER TABLE {} ALTER COLUMN {} TYPE {} USING {}::{}").format(
+                _qualified(table), pg_sql.Identifier(col), pg_sql.SQL(live_type),
+                pg_sql.Identifier(col), pg_sql.SQL(live_type)))
+    elif norm in ("column_drop_add", "class3_column_drop_add", "column_drop", "column_add"):
+        dropped = payload.get("dropped_columns") or []
+        added = payload.get("added_columns") or []
+        for col in [dropped] if isinstance(dropped, str) else dropped:
+            if table:
+                statements.append(pg_sql.SQL("ALTER TABLE {} DROP COLUMN IF EXISTS {}").format(
+                    _qualified(table), pg_sql.Identifier(col)))
+        for col in [added] if isinstance(added, str) else added:
+            if table:
+                statements.append(pg_sql.SQL("ALTER TABLE {} ADD COLUMN IF NOT EXISTS {} TEXT").format(
+                    _qualified(table), pg_sql.Identifier(col)))
+    elif norm in ("nullability", "nullability_shift", "nullability_change", "class4_nullability"):
+        col = payload.get("column_name") or old_column
+        if table and col:
+            statements.append(pg_sql.SQL("ALTER TABLE {} ALTER COLUMN {} DROP NOT NULL").format(
+                _qualified(table), pg_sql.Identifier(col)))
+    elif norm in ("model_rename", "class5_model_rename"):
+        old_rel = payload.get("old_model_name") or ""
+        new_rel = payload.get("new_model_name") or payload.get("new_table_name") or ""
+        old_parts = _source_table(f"SELECT 1 FROM {old_rel}", dialect) if old_rel else table
+        new_name = new_rel.split(".")[-1] if new_rel else ""
+        if old_parts and new_name:
+            statements.append(pg_sql.SQL("ALTER TABLE {} RENAME TO {}").format(
+                _qualified(old_parts), pg_sql.Identifier(new_name)))
+
+    logs: List[str] = []
+    for stmt in statements:
+        text = stmt.as_string(cur)
+        cur.execute("SAVEPOINT drift_sim;")
+        try:
+            cur.execute(stmt)
+            cur.execute("RELEASE SAVEPOINT drift_sim;")
+            logs.append(f"Simulated upstream drift: {text}")
+        except Exception as exc:
+            cur.execute("ROLLBACK TO SAVEPOINT drift_sim;")
+            logs.append(f"Drift simulation skipped ({text}): {exc}".strip())
+    return logs
 
 
 def _attach_remediation(
@@ -306,6 +403,7 @@ def run_drift_repair_pipeline(
     # Step 3: AST Confidence Computation (C_AST)
     # --------------------------------------------------------------------------
     rename_ambiguous = False
+    unknown_target_reason = ""
     if norm_class in ("column_rename", "class1_rename", "class_1", "rename"):
         # Pre-flight detection flags renames whose runner-up candidate scored within 0.05
         rename_ambiguous = bool(effective_payload.get("ambiguous_rename", False))
@@ -339,10 +437,21 @@ def run_drift_repair_pipeline(
     elif norm_class in ("model_rename", "class5_model_rename"):
         old_m = effective_payload.get("old_model_name") or effective_payload.get("old_table_name") or ""
         new_m = effective_payload.get("new_model_name") or effective_payload.get("new_table_name") or ""
-        s_name = calculate_name_similarity(old_m, new_m) if old_m and new_m else 1.0
         t_compat = 1.0
         i_catalog = 1.0
-        c_ast = float(effective_payload.get("confidence", round(0.4 * s_name + 0.6, 4)))
+        if old_m and new_m:
+            s_name = calculate_name_similarity(old_m, new_m)
+            c_ast = float(effective_payload.get("confidence", round(0.4 * s_name + 0.6, 4)))
+        else:
+            # The replacement relation is unknown (e.g. 'relation "x" does not exist' with no
+            # hint): there is nothing safe to point the query at, so no patch and C_AST = 0.
+            s_name = 0.0
+            c_ast = 0.0
+            patched_sql = broken_sql
+            unknown_target_reason = (
+                f"Upstream relation '{old_m or '?'}' is missing and no replacement relation is known; "
+                "no automated patch was generated."
+            )
     else:
         s_name = 1.0
         t_compat = 1.0
@@ -389,14 +498,17 @@ def run_drift_repair_pipeline(
                             with open(init_sql_path, "r", encoding="utf-8") as f:
                                 cur.execute(f.read())
 
-                        # Simulate upstream schema drift if column rename
-                        if old_col_val and new_col_val and old_col_val.lower() != new_col_val.lower():
-                            try:
-                                cur.execute(
-                                    f"ALTER TABLE raw.raw_customers RENAME COLUMN {old_col_val} TO {new_col_val};"
-                                )
-                            except Exception:
-                                pass
+                        # Change the seeded baseline into the drifted upstream schema
+                        drift_logs = _simulate_upstream_drift(
+                            cur,
+                            failure_class=failure_class,
+                            broken_sql=broken_sql,
+                            payload=effective_payload,
+                            old_column=old_col_val,
+                            new_column=new_col_val,
+                            live_type=str(live_t or ""),
+                            dialect=dialect,
+                        )
 
                         # Deploy candidate patch view
                         cur.execute("CREATE SCHEMA IF NOT EXISTS analytics;")
@@ -406,14 +518,17 @@ def run_drift_repair_pipeline(
                         clean_patch = patched_sql.strip().rstrip(";")
                         cur.execute(f"CREATE VIEW {target_relation} AS {clean_patch};")
 
-                        # Build downstream mart table if testing DAG
-                        try:
-                            cur.execute(
-                                "CREATE TABLE IF NOT EXISTS analytics.customers AS "
-                                "SELECT customer_id, customer_phone, email, created_at FROM analytics.stg_customers;"
-                            )
-                        except Exception:
-                            pass
+                        # Build the downstream customers mart when the customers model is under test
+                        if target_relation == "analytics.stg_customers":
+                            cur.execute("SAVEPOINT build_mart;")
+                            try:
+                                cur.execute(
+                                    "CREATE TABLE IF NOT EXISTS analytics.customers AS "
+                                    "SELECT customer_id, customer_phone, email, created_at FROM analytics.stg_customers;"
+                                )
+                                cur.execute("RELEASE SAVEPOINT build_mart;")
+                            except Exception:
+                                cur.execute("ROLLBACK TO SAVEPOINT build_mart;")
 
                     conn.commit()
 
@@ -427,7 +542,7 @@ def run_drift_repair_pipeline(
                 tests_total = dbt_run["total"]
                 tests_passed = dbt_run["passed"]
                 tests_failed = dbt_run["failed"]
-                execution_logs = dbt_run["logs"]
+                execution_logs = drift_logs + list(dbt_run["logs"])
         except Exception as exc:
             f_tests = 1.0
             tests_total = 0
@@ -450,6 +565,8 @@ def run_drift_repair_pipeline(
     class_override_active = decision.class_override or requires_tier2_override
     tier_str = decision.tier.value if hasattr(decision.tier, "value") else str(decision.tier)
     reasons = list(decision.reasons)
+    if unknown_target_reason:
+        reasons.append(unknown_target_reason)
     if rename_ambiguous:
         reasons.append(
             f"{AMBIGUITY_REASON}: runner-up '{effective_payload.get('runner_up_column', '?')}' scored within "

@@ -281,3 +281,14 @@ def test_webhook_ignores_mock_sandbox_in_request_metadata(client, monkeypatch):
     response = client.post("/api/v1/webhook/failure", json=body, headers=AUTH)
     assert response.status_code == 200
     assert captured["mock_sandbox_result"] is None
+
+
+def test_parse_column_rename_with_table_qualified_hint():
+    """Postgres often qualifies the hint column; only the column name is used for the repair."""
+    cls, payload = parse_dbt_postgres_error(
+        'ERROR: column "order_total" does not exist\n'
+        'HINT:  Perhaps you meant to reference the column "raw_orders.order_total_amount".'
+    )
+    assert cls == "column_rename"
+    assert payload["old_col"] == "order_total"
+    assert payload["new_col"] == "order_total_amount"

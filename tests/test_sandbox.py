@@ -244,3 +244,35 @@ def test_run_dbt_tests_live_verification():
         assert broken_results["total"] >= 1
         assert broken_results["failed"] > 0
         assert broken_results["f_tests"] > 0.0
+
+
+@pytest.mark.skipif(not is_docker_available(), reason="Docker daemon is not reachable")
+def test_init_sql_seeds_all_four_raw_tables():
+    """testbed/init.sql creates and seeds customers, orders, products and payments."""
+    patched_sql = "SELECT order_id, customer_id, order_total FROM raw.raw_orders"
+
+    with SandboxContainer(image_name="postgres:15-alpine", db_name="test_four_tables_db") as sandbox:
+        sandbox.seed_schema_and_patch(
+            init_sql_path="testbed/init.sql",
+            patched_sql=patched_sql,
+            model_name="stg_orders",
+        )
+        params = sandbox.connection_params
+        conn = psycopg2.connect(
+            host=params["host"],
+            port=params["port"],
+            user=params["user"],
+            password=params["password"],
+            dbname=params["dbname"],
+        )
+        with conn.cursor() as cur:
+            counts = {}
+            for table in ("raw_customers", "raw_orders", "raw_products", "raw_payments"):
+                cur.execute(f"SELECT count(*) FROM raw.{table};")
+                counts[table] = cur.fetchone()[0]
+            cur.execute("SELECT count(*) FROM analytics.stg_orders;")
+            staged_orders = cur.fetchone()[0]
+        conn.close()
+
+    assert counts == {"raw_customers": 10, "raw_orders": 12, "raw_products": 8, "raw_payments": 12}
+    assert staged_orders == 12

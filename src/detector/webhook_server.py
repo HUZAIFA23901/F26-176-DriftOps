@@ -85,7 +85,8 @@ def parse_dbt_postgres_error(error_message: str) -> Tuple[str, Dict[str, Any]]:
     )
     if rename_hint_match:
         old_col = rename_hint_match.group("old_col")
-        new_col = rename_hint_match.group("new_col")
+        # Postgres often qualifies the hint ("raw_orders.order_total_amount"): keep the column name only
+        new_col = rename_hint_match.group("new_col").split(".")[-1]
         return "column_rename", {
             "old_col": old_col,
             "new_col": new_col,

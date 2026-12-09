@@ -133,8 +133,21 @@ driftops-core/
 │   ├── orchestrator/            # End-to-end pipeline & pre-flight runner
 │   └── remediation/             # Git branch/diff generator & GitHub PR/Issue REST client
 ├── testbed/                     # PostgreSQL init SQL & dbt-core verification project
+│   ├── init.sql                 # Baseline warehouse: 4 raw tables with seed data
+│   └── models/                  # stg_customers, customers, stg_orders, stg_products, stg_payments + tests
 └── tests/                       # Comprehensive unit & E2E integration test suite
 ```
+
+### Test warehouse (`testbed/`)
+
+| Raw table | Rows | Key columns | dbt model(s) |
+| :--- | ---: | :--- | :--- |
+| `raw.raw_customers` | 10 | `id`, `customer_phone`, `email`, `status`, `loyalty_tier` | `stg_customers` → `customers` |
+| `raw.raw_orders` | 12 | `order_id`, `customer_id`, `product_id`, `status`, `amount_cents`, `order_total` | `stg_orders` |
+| `raw.raw_products` | 8 | `product_id`, `product_name`, `unit_price`, `sku`, `stock_qty` | `stg_products` |
+| `raw.raw_payments` | 12 | `payment_id`, `order_id`, `payment_method`, `amount`, `paid_at` | `stg_payments` |
+
+`init.sql` is the baseline (expected) schema. In live Docker mode the sandbox seeds it, applies the drift under test to the table the model reads from (rename, type change, drop/add, nullability or table rename), deploys the candidate patch and runs that model's dbt tests. The dashboard's Repair tab has 3–4 cases for each of Classes 1–5 across these tables.
 
 ---
 
